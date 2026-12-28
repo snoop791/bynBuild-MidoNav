@@ -57,6 +57,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -95,6 +96,7 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
+import java.util.Locale
 
 private const val ROUTE_SOURCE = "midonav-route"
 private const val ROUTE_CASING_LAYER = "midonav-route-casing"
@@ -128,6 +130,10 @@ fun MapScreen(
     val dark = nightMode == "night" || (nightMode == "auto" && isSystemInDarkTheme())
 
     var follow by remember { mutableStateOf(true) }
+    var followCentered by remember { mutableStateOf(false) }
+    var recenterTick by remember { mutableIntStateOf(0) }
+    var listenersAttached by remember { mutableStateOf(false) }
+    val routeDestination by vm.routeDestination.collectAsState()
     var threeD by remember { mutableStateOf(false) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
     var styleRef by remember { mutableStateOf<Style?>(null) }
@@ -160,6 +166,29 @@ fun MapScreen(
     LaunchedEffect(dark, installed) {
         mapView.getMapAsync { map ->
             mapRef = map
+            // The map must stay freely pannable/zoomable: gestures always on,
+            // and a user gesture stops the GPS-follow camera from fighting back.
+            map.uiSettings.apply {
+                isScrollGesturesEnabled = true
+                isZoomGesturesEnabled = true
+                isRotateGesturesEnabled = true
+                isTiltGesturesEnabled = true
+            }
+            if (!listenersAttached) {
+                listenersAttached = true
+                map.addOnCameraMoveStartedListener { reason ->
+                    if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                        follow = false
+                        followCentered = false
+                    }
+                }
+                // Long-press anywhere: use that point as the route destination.
+                map.addOnMapLongClickListener { latLng ->
+                    val point = dev.midonav.core.model.LatLng(latLng.latitude, latLng.longitude)
+                    vm.setRouteDestination(point, formatCoords(point))
+                    true
+                }
+            }
             val tiles = vm.regionManager.installedMetas()
                 .minByOrNull { it.area }
                 ?.let { vm.regionManager.tilesFile(it.regionId) }
@@ -169,12 +198,14 @@ fun MapScreen(
                     styleRef = style
                     applyRouteToStyle(style, activeRoute)
                     applyLocationToStyle(style, location)
+                    applyTargetToStyle(style, routeDestination?.first)
                 }
             } else {
                 map.setStyle(MapStyles.ONLINE_STYLE_URL) { style ->
                     styleRef = style
                     applyRouteToStyle(style, activeRoute)
                     applyLocationToStyle(style, location)
+                    applyTargetToStyle(style, routeDestination?.first)
                 }
             }
             if (!cameraInitialized) {
@@ -200,11 +231,35 @@ fun MapScreen(
         styleRef?.let { applyLocationToStyle(it, location) }
     }
 
-    LaunchedEffect(location, follow, threeD) {
+    LaunchedEffect(routeDestination, styleRef) {
+        styleRef?.let { applyTargetToStyle(it, routeDestination?.first) }
+    }
+
+    LaunchedEffect(location, follow, threeD, recenterTick, navState != null) {
         val fix = location ?: return@LaunchedEffect
         if (!follow) return@LaunchedEffect
         val map = mapRef ?: return@LaunchedEffect
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(cameraPositionFor(fix, threeD)), 600)
+        if (navState != null) {
+            // Tight follow only during active navigation (bearing + tilt).
+            val zoom = map.cameraPosition.zoom.takeIf { it > 0 } ?: 16.0
+            map.animateCamera(CameraUpdateFactory.newCameraPosition(cameraPositionFor(fix, threeD, zoom)), 500)
+        } else if (!followCentered) {
+            // Center once when following is (re)enabled; afterwards the camera
+            // belongs to the user (pan/zoom are never overridden by GPS fixes).
+            followCentered = true
+            val zoom = map.cameraPosition.zoom.takeIf { it >= 10.0 } ?: 15.0
+            map.animateCamera(
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder()
+                        .target(LatLng(fix.position.latitude, fix.position.longitude))
+                        .zoom(zoom)
+                        .bearing(0.0)
+                        .tilt(if (threeD) 45.0 else 0.0)
+                        .build(),
+                ),
+                600,
+            )
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -309,13 +364,24 @@ fun MapScreen(
             val controlModifier = Modifier.shadow(4.dp, RoundedCornerShape(24.dp))
             Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface, modifier = controlModifier) {
                 Column {
-                    IconButton(onClick = { follow = !follow }) {
+                    IconButton(onClick = {
+                        // GPS button: (re)center on the current position.
+                        follow = true
+                        followCentered = false
+                        recenterTick++
+                    }) {
                         Icon(
                             Icons.Filled.MyLocation, contentDescription = l(uiLanguage, "GPS folgen", "Follow GPS"),
                             tint = if (follow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(onClick = { threeD = !threeD }) {
+                    IconButton(onClick = {
+                        threeD = !threeD
+                        if (follow) {
+                            followCentered = false
+                            recenterTick++
+                        }
+                    }) {
                         Icon(
                             Icons.Filled.Navigation, contentDescription = "3D",
                             tint = if (threeD) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -556,10 +622,10 @@ private fun maneuverIcon(modifier: TurnModifier?): ImageVector = when (modifier)
     else -> Icons.Filled.ArrowUpward
 }
 
-private fun cameraPositionFor(fix: LocationFix, threeD: Boolean): CameraPosition =
+private fun cameraPositionFor(fix: LocationFix, threeD: Boolean, zoom: Double = 16.0): CameraPosition =
     CameraPosition.Builder()
         .target(LatLng(fix.position.latitude, fix.position.longitude))
-        .zoom(16.0)
+        .zoom(zoom)
         .bearing(fix.bearingDeg ?: 0.0)
         .tilt(if (threeD) 45.0 else 0.0)
         .build()
@@ -626,6 +692,26 @@ private fun applyRouteToStyle(style: Style, route: RouteResult?) {
     }
 }
 
+private const val TARGET_SOURCE = "midonav-target"
+
+private fun applyTargetToStyle(style: Style, point: dev.midonav.core.model.LatLng?) {
+    val collection = pointCollection(point)
+    val existing = style.getSource(TARGET_SOURCE) as? GeoJsonSource
+    if (existing == null) {
+        style.addSource(GeoJsonSource(TARGET_SOURCE, collection))
+        style.addLayer(
+            CircleLayer("midonav-target-circle", TARGET_SOURCE).withProperties(
+                PropertyFactory.circleRadius(11f),
+                PropertyFactory.circleColor("#D64545"),
+                PropertyFactory.circleStrokeWidth(4f),
+                PropertyFactory.circleStrokeColor("#FFFFFF"),
+            ),
+        )
+    } else {
+        existing.setGeoJson(collection)
+    }
+}
+
 private fun applyLocationToStyle(style: Style, fix: LocationFix?) {
     val collection = pointCollection(fix?.position)
     val existing = style.getSource(LOCATION_SOURCE) as? GeoJsonSource
@@ -644,7 +730,7 @@ private fun applyLocationToStyle(style: Style, fix: LocationFix?) {
     }
 }
 
-internal fun formatKm(meters: Double): String = "%.1f".format(meters / 1000.0)
+internal fun formatKm(meters: Double): String = String.format(Locale.getDefault(), "%.1f", meters / 1000.0)
 
 internal fun formatDuration(seconds: Double): String {
     val totalMinutes = (seconds / 60.0).toInt()

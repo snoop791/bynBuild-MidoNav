@@ -23,10 +23,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Directions
-import androidx.compose.material.icons.filled.DirectionsBike
+import androidx.compose.material.icons.automirrored.filled.DirectionsBike
 import androidx.compose.material.icons.filled.DirectionsBus
 import androidx.compose.material.icons.filled.DirectionsCar
-import androidx.compose.material.icons.filled.DirectionsWalk
+import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EvStation
 import androidx.compose.material.icons.filled.Favorite
@@ -85,7 +85,34 @@ import dev.midonav.core.model.LatLng
 import dev.midonav.offline.RegionCatalogEntry
 import dev.midonav.routing.model.RouteStrategy
 import dev.midonav.search.PlaceCategory
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+// Added for live suggestions, GPS-state handling and the sticky route CTA.
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import java.util.Locale
 
 // ------------------------------------------------------------------ Search
 
@@ -106,6 +133,17 @@ fun SearchScreen(
 
     LaunchedEffect(nonce) {
         if (initialCategory != null) category = initialCategory
+    }
+
+    val searchBusy by vm.searchBusy.collectAsState()
+
+    // Live suggestions while typing (debounced); also works online on mobile data.
+    LaunchedEffect(query, category) {
+        val q = query.trim()
+        if (q.length >= 2) {
+            delay(350)
+            if (query.trim() == q) vm.search(q, category)
+        }
     }
 
     Column(
@@ -139,11 +177,13 @@ fun SearchScreen(
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotBlank()) {
-                        IconButton(onClick = { vm.search(query, category) }) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = l(lang, "Suchen", "Search"))
+                        IconButton(onClick = { query = ""; vm.clearSearchResults() }) {
+                            Icon(Icons.Filled.Close, contentDescription = l(lang, "Leeren", "Clear"))
                         }
                     }
                 },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { vm.search(query.trim(), category) }),
                 shape = RoundedCornerShape(28.dp),
                 singleLine = true,
                 modifier = Modifier.weight(1f),
@@ -198,6 +238,21 @@ fun SearchScreen(
             }
         }
 
+        if (searchBusy) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 12.dp),
+            ) {
+                CircularProgressIndicator(Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    l(lang, "Suche läuft …", "Searching …"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
         if (results.isEmpty()) {
             if (query.isBlank() && category == null && history.isNotEmpty()) {
                 Spacer(Modifier.size(22.dp))
@@ -224,7 +279,7 @@ fun SearchScreen(
                         Text(entry.query, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
-            } else {
+            } else if (query.isNotBlank() && !searchBusy) {
                 Spacer(Modifier.size(28.dp))
                 Column(
                     Modifier.fillMaxWidth(),
@@ -251,7 +306,7 @@ fun SearchScreen(
                     .fillMaxWidth()
                     .padding(top = 10.dp)
                     .clickable {
-                        vm.setRouteDestination(hit.place.position, hit.place.name)
+                        vm.setRouteDestination(hit.place.position, hit.place.fullLabel)
                         onOpenRoute()
                     },
                 shape = RoundedCornerShape(22.dp),
@@ -293,7 +348,7 @@ fun SearchScreen(
                         Icon(Icons.Filled.Favorite, contentDescription = l(lang, "Favorit speichern", "Save favorite"))
                     }
                     IconButton(onClick = {
-                        vm.setRouteDestination(hit.place.position, hit.place.name)
+                        vm.setRouteDestination(hit.place.position, hit.place.fullLabel)
                         onOpenRoute()
                     }) {
                         Icon(
@@ -360,6 +415,7 @@ internal fun categoryLabel(lang: AppLanguage, category: String): String = l(
 
 private data class ModeOption(val value: String, val icon: ImageVector, val de: String, val en: String)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
     val lang by vm.preferences.uiLanguage.collectAsState(initial = AppLanguage.EN)
@@ -368,6 +424,37 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
     val routes by vm.routes.collectAsState()
     val activeRoute by vm.activeRoute.collectAsState()
     val results by vm.searchResults.collectAsState()
+    val routingBusy by vm.routingBusy.collectAsState()
+    val searchBusy by vm.searchBusy.collectAsState()
+    val context = LocalContext.current
+
+    // GPS prerequisite state (no permission / location off / still searching),
+    // refreshed whenever the screen resumes so returning from Settings updates it.
+    var prereqTick by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) prereqTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { prereqTick++ }
+    val hasLocationPermission = remember(prereqTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+    val gpsEnabled = remember(prereqTick) {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            lm?.isLocationEnabled == true
+        } else {
+            lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
+                lm?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+        }
+    }
     val handover by vm.routeDestination.collectAsState()
     val avoidTolls by vm.preferences.avoidTolls.collectAsState(initial = false)
     val avoidHighways by vm.preferences.avoidHighways.collectAsState(initial = false)
@@ -382,25 +469,43 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
     var strategy by remember { mutableStateOf(RouteStrategy.FASTEST) }
     var includeCharging by remember { mutableStateOf(false) }
     var routeName by remember { mutableStateOf("") }
+    val start = location?.position
+    val goal = destination
 
     LaunchedEffect(handover) {
         val (point, label) = handover ?: return@LaunchedEffect
         destination = point
         destinationLabel = label
         searchText = label
+        vm.clearRouteDestination()
+    }
+
+    // Live suggestions while typing (debounced; skipped once a goal is picked).
+    LaunchedEffect(searchText) {
+        val q = searchText.trim()
+        if (destination == null) {
+            if (q.length >= 2) {
+                delay(400)
+                if (searchText.trim() == q && destination == null) vm.search(q)
+            } else if (q.isEmpty()) {
+                vm.clearSearchResults()
+            }
+        }
     }
 
     val modes = listOf(
         ModeOption("car", Icons.Filled.DirectionsCar, "Auto", "Car"),
         ModeOption("motorcycle", Icons.Filled.TwoWheeler, "Motorrad", "Motorcycle"),
-        ModeOption("bike", Icons.Filled.DirectionsBike, "Fahrrad", "Bike"),
-        ModeOption("foot", Icons.Filled.DirectionsWalk, "Zu Fuß", "Walking"),
+        ModeOption("bike", Icons.AutoMirrored.Filled.DirectionsBike, "Fahrrad", "Bike"),
+        ModeOption("foot", Icons.AutoMirrored.Filled.DirectionsWalk, "Zu Fuß", "Walking"),
         ModeOption("hiking", Icons.Filled.Hiking, "Wandern", "Hiking"),
         ModeOption("transit", Icons.Filled.DirectionsBus, "ÖPNV (Auto)", "Transit (car)"),
     )
 
+    Column(Modifier.fillMaxSize()) {
     Column(
         Modifier
+            .weight(1f)
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 16.dp),
@@ -424,7 +529,7 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
                     Column {
                         Text(l(lang, "Start", "From"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            location?.let { "${it.position.latitude}, ${it.position.longitude}" }
+                            location?.let { "${l(lang, "Aktueller Standort", "Current location")} (${formatCoords(it.position)})" }
                                 ?: l(lang, "Standort wird gesucht … (GPS aktivieren)", "Waiting for GPS … (enable location)"),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
@@ -466,6 +571,20 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
                 onValueChange = { searchText = it },
                 placeholder = { Text(l(lang, "Zieladresse suchen …", "Search destination …")) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchText.isNotBlank()) {
+                        IconButton(onClick = {
+                            searchText = ""
+                            destination = null
+                            destinationLabel = ""
+                            vm.clearSearchResults()
+                        }) {
+                            Icon(Icons.Filled.Close, contentDescription = l(lang, "Leeren", "Clear"))
+                        }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { vm.search(searchText.trim()) }),
                 shape = RoundedCornerShape(28.dp),
                 singleLine = true,
                 modifier = Modifier.weight(1f),
@@ -478,36 +597,90 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
                 Text(l(lang, "Finden", "Find"), fontWeight = FontWeight.SemiBold)
             }
         }
-        for (hit in results.take(5)) {
+        for (hit in results.take(8)) {
+            val selectedHit = destination == hit.place.position
             Row(
                 Modifier
                     .fillMaxWidth()
                     .clickable {
                         destination = hit.place.position
-                        destinationLabel = hit.place.name
+                        destinationLabel = hit.place.fullLabel
+                        searchText = hit.place.fullLabel
                     }
                     .padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Filled.Search, contentDescription = null,
+                    tint = if (selectedHit) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
                 Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(hit.place.fullLabel, style = MaterialTheme.typography.bodyMedium)
+                    val meta = listOfNotNull(
+                        hit.distanceMeters?.let { "${formatKm(it)} km" },
+                        if (hit.source == "online") "online" else l(lang, "offline", "offline"),
+                    ).joinToString(" · ")
+                    Text(
+                        meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (selectedHit) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+        if (searchBusy) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 6.dp),
+            ) {
+                CircularProgressIndicator(Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    listOf(hit.place.name, hit.place.displayAddress).filter { it.isNotBlank() }.joinToString(" — "),
-                    style = MaterialTheme.typography.bodyMedium,
+                    l(lang, "Suche läuft …", "Searching …"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        } else if (destination == null && searchText.trim().length >= 2 && results.isEmpty()) {
+            Text(
+                l(lang, "Keine Treffer — Schreibweise prüfen oder Internetverbindung.", "No results — check spelling or connection."),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 6.dp),
+            )
         }
 
         waypoints.forEachIndexed { index, point ->
-            Text(
-                "${l(lang, "Zwischenstopp", "Stop")} ${index + 1}: ${point.latitude}, ${point.longitude}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(top = 4.dp),
-            )
+            ) {
+                Text(
+                    "${l(lang, "Zwischenstopp", "Stop")} ${index + 1}: ${formatCoords(point)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { waypoints.removeAt(index) }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = l(lang, "Zwischenstopp entfernen", "Remove stop"))
+                }
+            }
         }
         OutlinedButton(
-            onClick = { destination?.let { waypoints.add(it) } },
+            onClick = {
+                destination?.let {
+                    waypoints.add(it)
+                    destination = null
+                    destinationLabel = ""
+                    searchText = ""
+                    vm.clearSearchResults()
+                }
+            },
             enabled = destination != null,
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.padding(top = 8.dp),
@@ -521,9 +694,10 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
         Spacer(Modifier.size(20.dp))
         Text(l(lang, "Fahrzeug", "Vehicle"), style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.size(10.dp))
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        FlowRow(
+            Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             for (option in modes) {
                 val selected = mode == option.value
@@ -531,7 +705,10 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
                     shape = RoundedCornerShape(20.dp),
                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
                     border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.clickable { mode = option.value },
+                    modifier = Modifier.clickable {
+                        mode = option.value
+                        scope.launch { vm.preferences.setPreferredMode(option.value) }
+                    },
                 ) {
                     Column(
                         Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -555,11 +732,14 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
         Spacer(Modifier.size(18.dp))
         Text(l(lang, "Routenart", "Route type"), style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.size(8.dp))
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        // Only optimization strategies here; avoid-highway/toll/ferry live in the
+        // switches below (same flags, one clear place only).
+        FlowRow(
+            Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            for (s in RouteStrategy.entries) {
+            for (s in listOf(RouteStrategy.FASTEST, RouteStrategy.SHORTEST, RouteStrategy.ECO)) {
                 FilterChip(
                     selected = strategy == s,
                     onClick = { strategy = s },
@@ -586,30 +766,7 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
             }
         }
 
-        val start = location?.position
-        val goal = destination
         Spacer(Modifier.size(18.dp))
-        Button(
-            onClick = {
-                if (start != null && goal != null) {
-                    vm.planRoute(start, waypoints + goal, mode, strategy, includeCharging)
-                }
-            },
-            enabled = start != null && goal != null,
-            shape = RoundedCornerShape(28.dp),
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        ) {
-            Icon(Icons.Filled.Directions, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text(l(lang, "Route berechnen", "Calculate route"), style = MaterialTheme.typography.titleSmall)
-        }
-        if (start == null) {
-            Text(
-                l(lang, "Für die Routenberechnung wird deine GPS-Position benötigt (Standortfreigabe in den Geräteeinstellungen).", "Route calculation needs your GPS position (allow location in device settings)."),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
 
         for (route in routes) {
             val selected = route === activeRoute
@@ -683,7 +840,94 @@ fun RouteScreen(vm: AppViewModel, onNavigate: () -> Unit) {
         }
         Spacer(Modifier.size(28.dp))
     }
+
+    // Sticky bottom bar: the calculate button is always visible and explains
+    // exactly what is missing (permission / GPS off / no destination yet).
+    Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {
+            when {
+                routingBusy -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        l(lang, "Route wird berechnet …", "Calculating route …"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                start == null && !hasLocationPermission -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        l(lang, "Standortfreigabe fehlt für die Routenplanung.", "Location permission is needed for routing."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = {
+                        permissionLauncher.launch(
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                        )
+                    }) { Text(l(lang, "Erlauben", "Allow")) }
+                }
+                start == null && !gpsEnabled -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        l(lang, "GPS ist ausgeschaltet.", "GPS is turned off."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    }) { Text(l(lang, "GPS an", "Turn GPS on")) }
+                }
+                start == null -> Text(
+                    l(lang, "GPS wird gesucht … (GPS aktivieren)", "Waiting for GPS … (enable location)"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                goal == null -> Text(
+                    l(lang, "Wähle ein Ziel aus den Vorschlägen oder halte es auf der Karte gedrückt.", "Pick a destination from the suggestions or long-press it on the map."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.size(8.dp))
+            Button(
+                onClick = {
+                    if (start != null && goal != null) {
+                        vm.planRoute(start, waypoints + goal, mode, strategy, includeCharging)
+                    }
+                },
+                enabled = start != null && goal != null && !routingBusy,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (routingBusy) {
+                    CircularProgressIndicator(
+                        Modifier.size(18.dp),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Icon(Icons.Filled.Directions, contentDescription = null)
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (routingBusy) {
+                        l(lang, "Route wird berechnet …", "Calculating route …")
+                    } else {
+                        l(lang, "Route berechnen", "Calculate route")
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
+        }
+    }
+    }
 }
+
+internal fun formatCoords(point: LatLng): String =
+    String.format(Locale.getDefault(), "%.5f, %.5f", point.latitude, point.longitude)
 
 private fun strategyLabel(lang: AppLanguage, s: RouteStrategy): String = l(
     lang,

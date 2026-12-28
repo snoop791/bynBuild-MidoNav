@@ -113,6 +113,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _searchResults = MutableStateFlow<List<SearchHit>>(emptyList())
     val searchResults: StateFlow<List<SearchHit>> = _searchResults
 
+    /** True while a search (live suggestions) runs — drives progress UI. */
+    private val _searchBusy = MutableStateFlow(false)
+    val searchBusy: StateFlow<Boolean> = _searchBusy
+
+    /** True while a route calculation runs — disables the button, shows progress. */
+    private val _routingBusy = MutableStateFlow(false)
+    val routingBusy: StateFlow<Boolean> = _routingBusy
+
+    private var searchJob: Job? = null
+
+    /** UI language cached synchronously so one-shot messages can localize. */
+    val uiLanguageState: StateFlow<AppLanguage> = preferences.uiLanguage
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppLanguage.EN)
+
+    private fun tr(de: String, en: String): String =
+        if (uiLanguageState.value == AppLanguage.DE) de else en
+
     private val _routes = MutableStateFlow<List<RouteResult>>(emptyList())
     val routes: StateFlow<List<RouteResult>> = _routes
 
@@ -125,6 +142,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setRouteDestination(point: LatLng, label: String) {
         _routeDestination.value = point to label
+    }
+
+    /** Clears a handed-over destination so the route tab does not replay it. */
+    fun clearRouteDestination() {
+        _routeDestination.value = null
     }
 
     private val _tileDownloads = MutableStateFlow<Map<String, TileDownloadUi>>(emptyMap())
@@ -175,7 +197,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graphCache[meta.regionId]?.let { return@withContext it }
         val file = regionManager.graphFile(meta.regionId) ?: return@withContext null
         runCatching { CompactGraphFormat.toGraph(file.readText()) }
-            .getOrElse { _message.value = "Route data error: ${it.message}"; null }
+            .getOrElse { _message.value = "${tr("Routendaten-Fehler", "Route data error")}: ${it.message}"; null }
             .also { if (it != null) graphCache[meta.regionId] = it }
     }
 
@@ -279,28 +301,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             regionManager.deleteRegion(entry.id)
             graphCache.remove(entry.id)
             placeIndexRegionId = null
-            _message.value = "${entry.name} deleted"
+            _message.value = tr("${entry.name} gelöscht", "${entry.name} deleted")
         }
     }
 
     // ---------- search ----------
 
     fun search(query: String, category: String? = null) {
-        viewModelScope.launch {
-            val index = ensurePlaceIndex()
-            val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
-            val service = SearchService({ index }, photon)
-            val near = _location.value?.position
-            val onlineEnabled = preferences.onlineSearch.first() &&
-                (isOnWifi() || preferences.downloadOnMobile.first())
-            val lang = preferences.uiLanguage.first().code
-            _searchResults.value = service.search(query, near, category, null, onlineEnabled, lang)
-            if (query.isNotBlank()) historyRepo.record(query, near)
+        // Cancel the previous (possibly still running) search so a slow older
+        // query can never overwrite the results of a newer one (live typing).
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchBusy.value = true
+            try {
+                val index = ensurePlaceIndex()
+                val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
+                val service = SearchService({ index }, photon)
+                val near = _location.value?.position
+                // Online suggestions are tiny requests: allow them on any
+                // connection (not just Wi-Fi) when online search is enabled.
+                // The Wi-Fi-only rule still applies to large map downloads.
+                val onlineEnabled = preferences.onlineSearch.first() && isOnline()
+                val lang = preferences.uiLanguage.first().code
+                _searchResults.value = service.search(query, near, category, null, onlineEnabled, lang)
+                if (query.isNotBlank()) historyRepo.record(query, near)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _searchResults.value = emptyList()
+                _message.value = tr("Suche fehlgeschlagen: ${e.message}", "Search failed: ${e.message}")
+            } finally {
+                _searchBusy.value = false
+            }
         }
     }
 
-    private fun isOnWifi(): Boolean = runCatching {
-        dev.midonav.core.connectivity.ConnectivityMonitor(getApplication()).current().isWifi
+    private fun isOnline(): Boolean = runCatching {
+        dev.midonav.core.connectivity.ConnectivityMonitor(getApplication()).current().available
     }.getOrDefault(false)
 
     /** Online routing/search data may only flow over unmetered links unless the user opted into mobile downloads. */
@@ -322,19 +359,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * localized category keyword near the current position.
      */
     fun searchNearbyCategory(category: String) {
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchBusy.value = true
+            try {
             val near = _location.value?.position
             val index = ensurePlaceIndex()
             val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
             val lang = preferences.uiLanguage.first().code
-            val onlineEnabled = preferences.onlineSearch.first() &&
-                (isOnWifi() || preferences.downloadOnMobile.first())
+            val onlineEnabled = preferences.onlineSearch.first() && isOnline()
             _searchResults.value = if (index != null) {
                 SearchService({ index }, photon)
                     .search("", near, category, null, onlineEnabled, lang)
             } else {
                 SearchService({ null }, photon)
                     .search(categoryKeyword(category), near, null, null, onlineEnabled, lang)
+            }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _searchResults.value = emptyList()
+            } finally {
+                _searchBusy.value = false
             }
         }
     }
@@ -374,6 +420,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         includeChargingStop: Boolean,
     ) {
         viewModelScope.launch {
+          try {
+            _routingBusy.value = true
             val german = preferences.uiLanguage.first() == AppLanguage.DE
             val graph = ensureGraphFor(from)
             val lang = preferences.voiceLanguage.first()
@@ -422,17 +470,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 withContext(Dispatchers.IO) {
+                    // Online routing now honours the same strategy + avoid
+                    // toggles as offline routing (passed as OSRM excludes).
+                    val prof = strategy.toProfile(profile)
                     val legs = mutableListOf<RouteResult>()
                     var failed = false
                     for (i in 0 until allStops.size - 1) {
-                        val leg = OsrmRouter.route(http, allStops[i], allStops[i + 1], mode)
+                        val leg = OsrmRouter.route(
+                            http, allStops[i], allStops[i + 1], mode,
+                            prof.avoidHighways, prof.avoidTolls, prof.avoidFerries,
+                        )
                         if (leg == null) {
                             failed = true
                             break
                         }
                         legs.add(leg)
                     }
-                    if (failed || legs.isEmpty()) emptyList() else listOf(combineLegs(legs))
+                    if (failed || legs.isEmpty()) emptyList()
+                    else if (legs.size == 1 && allStops.size == 2) {
+                        // Offer the server's alternative routes too, like offline.
+                        val alts = OsrmRouter.routeAlternatives(
+                            http, allStops[0], allStops[1], mode,
+                            prof.avoidHighways, prof.avoidTolls, prof.avoidFerries,
+                        )
+                        if (alts.isEmpty()) legs else alts
+                    } else listOf(combineLegs(legs))
                 }
             } else {
                 _routes.value = emptyList()
@@ -462,6 +524,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "Route with ${results.size} option(s) ready${if (usedOnlineRouting) " (calculated online)" else ""}"
                 }
             }
+          } finally {
+            _routingBusy.value = false
+          }
         }
     }
 
@@ -514,7 +579,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val route = _activeRoute.value ?: return
         viewModelScope.launch {
             savedRoutesRepo.save(name.ifBlank { "Route" }, mode, waypoints, route.distanceMeters, route.durationSeconds)
-            _message.value = "Route saved"
+            _message.value = tr("Route gespeichert", "Route saved")
         }
     }
 
@@ -543,7 +608,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         lastRerouteAt = now
         val goal = route.points.lastOrNull() ?: return
         val lang = preferences.voiceLanguage.first()
-        val profile = VehicleProfile.forVehicle(vehicleType(NavigationController.mode))
+        val profile = VehicleProfile.forVehicle(
+            vehicleType(NavigationController.mode),
+            preferences.avoidHighways.first(),
+            preferences.avoidTolls.first(),
+            preferences.avoidFerries.first(),
+        )
         val graph = ensureGraphFor(fix.position)
         val replanned = (if (graph != null) {
             withContext(Dispatchers.Default) {
@@ -551,14 +621,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         } else if (onlineRoutingAllowed()) {
             withContext(Dispatchers.IO) {
-                OsrmRouter.route(http, fix.position, goal, NavigationController.mode)
+                OsrmRouter.route(
+                    http, fix.position, goal, NavigationController.mode,
+                    profile.avoidHighways, profile.avoidTolls, profile.avoidFerries,
+                )
             }
         } else {
             null
         }) ?: return
         NavigationController.begin(replanned, NavigationController.mode)
         _activeRoute.value = replanned
-        _message.value = "Route recalculated"
+        _message.value = tr("Route neu berechnet", "Route recalculated")
     }
 
     // ---------- favorites/history ----------
@@ -566,7 +639,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun addFavorite(name: String, point: LatLng, category: String = "place") {
         viewModelScope.launch {
             favoritesRepo.add(name, point, category)
-            _message.value = "Favorite saved"
+            _message.value = tr("Favorit gespeichert", "Favorite saved")
         }
     }
 
@@ -581,14 +654,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearTrips() {
         viewModelScope.launch {
             tripRepo.clearAll()
-            _message.value = "Statistics deleted"
+            _message.value = tr("Statistik gelöscht", "Statistics deleted")
         }
     }
 
     fun deletePersonalData() {
         viewModelScope.launch {
             clearAllPersonalData(db)
-            _message.value = "Personal data deleted"
+            _message.value = tr("Persönliche Daten gelöscht", "Personal data deleted")
         }
     }
 
@@ -597,14 +670,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun applyProfile(profile: NavigationProfile) {
         viewModelScope.launch {
             profileManager.apply(profile)
-            _message.value = "Profile applied: ${profile.name}"
+            _message.value = tr("Profil angewendet: ${profile.name}", "Profile applied: ${profile.name}")
         }
     }
 
     fun saveProfile(name: String) {
         viewModelScope.launch {
             profileManager.save(profileManager.snapshot(name))
-            _message.value = "Profile saved"
+            _message.value = tr("Profil gespeichert", "Profile saved")
         }
     }
 
@@ -618,7 +691,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val checker = UpdateChecker(getApplication(), http)
             runcatchingCheck(checker)
-            _message.value = "Update check finished"
+            _message.value = tr("Update-Prüfung abgeschlossen", "Update check finished")
         }
     }
 
@@ -626,9 +699,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { checker.checkSoftware() }
             .onSuccess { update ->
                 _softwareUpdate.value = update?.let { it.versionName to it.apkUrl }
-                if (update != null) _message.value = "New version ${update.versionName} available"
+                if (update != null) _message.value = tr("Neue Version ${update.versionName} verfügbar", "New version ${update.versionName} available")
             }
-            .onFailure { _message.value = "Update check failed: ${it.message}" }
+            .onFailure { _message.value = "${tr("Update-Prüfung fehlgeschlagen", "Update check failed")}: ${it.message}" }
     }
 
     fun downloadSoftwareUpdate() {
@@ -640,7 +713,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             var ok = false
             OkHttpDownloadClient(http).download(url, apk).collect { progress ->
                 if (progress is DownloadProgress.Done) ok = true
-                if (progress is DownloadProgress.Failed) _message.value = "Update download failed"
+                if (progress is DownloadProgress.Failed) _message.value = tr("Update-Download fehlgeschlagen", "Update download failed")
             }
             if (ok) {
                 getApplication<Application>().getSharedPreferences(UpdateKit.PREFS_NAME, Context.MODE_PRIVATE)
@@ -649,7 +722,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .putString(UpdateKit.KEY_APK_VERSION, target.first)
                     .apply()
                 refreshPendingApk()
-                _message.value = "Update downloaded and verified — tap Install"
+                _message.value = tr("Update heruntergeladen und geprüft — tippe auf Installieren", "Update downloaded and verified — tap Install")
             }
         }
     }
@@ -677,16 +750,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             getApplication<Application>().startActivity(intent)
-        }.onFailure { _message.value = "Could not open installer: ${it.message}" }
+        }.onFailure { _message.value = "${tr("Installer konnte nicht geöffnet werden", "Could not open installer")}: ${it.message}" }
     }
 
     fun sendReport(lat: Double, lon: Double, text: String) {
         viewModelScope.launch {
             val result = OsmNotesReporter(http).fileReport(lat, lon, text)
             _message.value = when (result) {
-                is OsmNotesReporter.Result.Sent -> "Report sent (OSM note #${result.noteId})"
+                is OsmNotesReporter.Result.Sent -> tr("Meldung gesendet (OSM-Notiz #${result.noteId})", "Report sent (OSM note #${result.noteId})")
                 is OsmNotesReporter.Result.Rejected -> result.reason
-                is OsmNotesReporter.Result.Failed -> "Report failed: ${result.message}"
+                is OsmNotesReporter.Result.Failed -> "${tr("Meldung fehlgeschlagen", "Report failed")}: ${result.message}"
             }
         }
     }

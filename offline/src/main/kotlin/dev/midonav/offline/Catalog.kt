@@ -55,7 +55,7 @@ object RegionCatalog {
 
     /** Default mirror for published region packs (maintainable in settings). */
     const val DEFAULT_PACK_BASE_URL =
-        "https://github.com/midonav/midonav-maps/releases/download"
+        "https://github.com/snoop791/bynBuild-MidoNav/releases/download"
 
     /**
      * Live OpenFreeMap TileJSON document. The app reads the current planet
