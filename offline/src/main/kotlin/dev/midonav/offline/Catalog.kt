@@ -57,6 +57,34 @@ object RegionCatalog {
     const val DEFAULT_PACK_BASE_URL =
         "https://github.com/midonav/midonav-maps/releases/download"
 
+    /**
+     * Live OpenFreeMap TileJSON document. The app reads the current planet
+     * tile URL template from here (the path contains a rotating version
+     * segment, so it must never be hard-coded) and assembles downloadable
+     * offline regions tile by tile on the device. Real, public and keyless;
+     * tiles are OpenMapTiles-schema vector tiles built from OSM data.
+     */
+    const val TILEJSON_URL = "https://tiles.openfreemap.org/planet"
+
+    /** Synthetic catalog entry for "download my current surroundings". */
+    fun surroundings(lat: Double, lon: Double): RegionCatalogEntry =
+        RegionCatalogEntry(
+            id = "umgebung",
+            name = "Aktuelle Umgebung",
+            country = "GPS",
+            continent = "—",
+            level = "region",
+            minLat = lat - 0.30,
+            minLon = lon - 0.45,
+            maxLat = lat + 0.30,
+            maxLon = lon + 0.45,
+            sizeMiBEstimate = 90,
+            version = "live",
+            dataDate = "live",
+            sourcePbfUrl = TILEJSON_URL,
+            packFileName = "umgebung.mbtiles",
+        )
+
     private fun de(id: String, name: String, size: Int, minLat: Double, minLon: Double, maxLat: Double, maxLon: Double, pbf: String) =
         RegionCatalogEntry(
             id = id, name = name, country = "Deutschland", continent = "Europa", level = "region",

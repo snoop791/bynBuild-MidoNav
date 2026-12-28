@@ -1,6 +1,8 @@
 package dev.midonav.offline
 
+import android.content.ContentValues
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.os.StatFs
 import dev.midonav.core.network.DownloadClient
 import dev.midonav.core.network.DownloadProgress
@@ -10,14 +12,37 @@ import dev.midonav.core.security.checksumMatches
 import dev.midonav.storage.InstalledRegion
 import dev.midonav.storage.RegionDao
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/** Progress snapshot emitted while a tile region is being downloaded. */
+data class TileDownloadProgress(
+    val doneTiles: Int,
+    val totalTiles: Int,
+    val downloadedBytes: Long,
+) {
+    val fraction: Float get() = if (totalTiles > 0) doneTiles.toFloat() / totalTiles else 0f
+}
 
 /** Metadata of an installed region pack (stored in <region>/installed-meta.json). */
 data class PackMeta(
@@ -31,6 +56,10 @@ data class PackMeta(
     val minLon: Double,
     val maxLat: Double,
     val maxLon: Double,
+    /** Highest zoom level included (tile downloads); 0 for legacy zip packs. */
+    val maxZoom: Int = 0,
+    /** Number of tiles stored in the pack (tile downloads); 0 if unknown. */
+    val tileCount: Int = 0,
 ) {
     fun contains(lat: Double, lon: Double): Boolean =
         lat in minLat..maxLat && lon in minLon..maxLon
@@ -54,6 +83,7 @@ class RegionManager(
     private val context: Context,
     private val downloadClient: DownloadClient,
     private val regionDao: RegionDao,
+    private val http: OkHttpClient = OkHttpClient(),
 ) {
     val regionsRoot: File = File(context.filesDir, "regions").apply { mkdirs() }
 
@@ -74,6 +104,8 @@ class RegionManager(
                 tilesFileName = o.optString("tilesFileName", "").ifBlank { null },
                 minLat = o.getDouble("minLat"), minLon = o.getDouble("minLon"),
                 maxLat = o.getDouble("maxLat"), maxLon = o.getDouble("maxLon"),
+                maxZoom = o.optInt("maxZoom", 0),
+                tileCount = o.optInt("tileCount", 0),
             )
         }.getOrNull()
     }
@@ -127,6 +159,253 @@ class RegionManager(
             }
         }
     }.flowOn(Dispatchers.IO)
+
+    // ---------------------------------------------------------------
+    // On-device tile pack builder (the working offline download path)
+    // ---------------------------------------------------------------
+
+    private data class PlanetTiles(
+        val template: String,
+        val version: String,
+        val vectorLayersJson: String?,
+    )
+
+    /**
+     * Downloads every vector tile of [entry] up to [maxZoom] from the live
+     * OpenFreeMap planet tileset and assembles a standard .mbtiles file on
+     * the device. This replaces the old publisher-ZIP download, whose
+     * default base URL pointed at a repository that does not exist, so
+     * downloads always failed.
+     *
+     * Resumable: tiles already present in the staging .mbtiles are kept
+     * (cancelling and restarting continues where it stopped). The finished
+     * pack is activated atomically; a failed attempt never touches a
+     * previously installed region.
+     */
+    suspend fun downloadRegionTiles(
+        entry: RegionCatalogEntry,
+        maxZoom: Int,
+        onProgress: (TileDownloadProgress) -> Unit = {},
+    ): PackMeta = withContext(Dispatchers.IO) {
+        val zoom = maxZoom.coerceIn(TileMath.MIN_ZOOM, TileMath.MAX_SUPPORTED_ZOOM)
+        val planet = fetchPlanetTiles()
+        val tiles = TileMath.tiles(entry, zoom)
+        require(tiles.isNotEmpty()) { "Region ${entry.name} contains no tiles" }
+
+        val staging = File(regionsRoot, "${entry.id}.staging").apply { mkdirs() }
+        val dbFile = File(staging, "tiles.mbtiles")
+        val db = openOrCreateMbTiles(dbFile, entry, zoom, planet)
+        val done = AtomicInteger(0)
+        val bytes = AtomicLong(0)
+        try {
+            onProgress(TileDownloadProgress(0, tiles.size, 0L))
+            for (chunk in tiles.chunked(4)) {
+                currentCoroutineContext().ensureActive()
+                // Resume support: skip tiles already stored in the staging file.
+                val missing = ArrayList<TileCoord>(chunk.size)
+                for (tile in chunk) {
+                    if (tileExists(db, tile)) done.incrementAndGet() else missing.add(tile)
+                }
+                val fetched: Map<TileCoord, ByteArray?> = if (missing.isEmpty()) {
+                    emptyMap()
+                } else {
+                    coroutineScope {
+                        missing.map { tile ->
+                            async { tile to fetchTileBytes(planet.template, tile) }
+                        }.awaitAll().toMap()
+                    }
+                }
+                db.beginTransaction()
+                try {
+                    for ((tile, data) in fetched) {
+                        if (data != null && data.isNotEmpty()) {
+                            insertTile(db, tile, data)
+                            bytes.addAndGet(data.size.toLong())
+                        }
+                        done.incrementAndGet()
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                onProgress(TileDownloadProgress(done.get(), tiles.size, bytes.get()))
+            }
+        } catch (t: Throwable) {
+            runCatching { db.close() }
+            throw t
+        }
+        db.close()
+
+        val sha = Hashing.sha256(dbFile)
+        val meta = PackMeta(
+            regionId = entry.id,
+            version = planet.version,
+            dataDate = entry.dataDate,
+            sha256 = sha,
+            sizeBytes = dbFile.length(),
+            tilesFileName = "tiles.mbtiles",
+            minLat = entry.minLat, minLon = entry.minLon,
+            maxLat = entry.maxLat, maxLon = entry.maxLon,
+            maxZoom = zoom,
+            tileCount = tiles.size,
+        )
+        writeInstalledMeta(staging, meta)
+        activateStaging(staging, entry.id)
+        regionDao.upsert(
+            InstalledRegion(
+                regionId = entry.id, name = entry.name, version = planet.version,
+                dataDate = entry.dataDate, packSha256 = sha, sizeBytes = dbFile.length(),
+            ),
+        )
+        meta
+    }
+
+    private fun fetchPlanetTiles(): PlanetTiles {
+        val request = Request.Builder()
+            .url(RegionCatalog.TILEJSON_URL)
+            .header("User-Agent", "MidoNav/1.0 (Android offline map builder)")
+            .build()
+        http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Map tile service answered HTTP ${response.code}")
+            }
+            val body = response.body?.string()
+                ?: throw IOException("Map tile service returned an empty answer")
+            val json = JSONObject(body)
+            val tiles = json.optJSONArray("tiles")
+                ?: throw IOException("Map tile service returned no tile URL")
+            val template = tiles.optString(0).takeIf { it.isNotBlank() }
+                ?: throw IOException("Map tile service returned no tile URL")
+            val segments = template.split('/')
+            val planetIndex = segments.indexOf("planet")
+            val version = segments.getOrNull(planetIndex + 1)?.takeIf { it.isNotBlank() } ?: "live"
+            val vectorLayers = json.optJSONArray("vector_layers")?.toString()
+            return PlanetTiles(template, version, vectorLayers)
+        }
+    }
+
+    private suspend fun fetchTileBytes(template: String, tile: TileCoord): ByteArray? =
+        suspendCancellableCoroutine { cont ->
+            val url = template
+                .replace("{z}", tile.z.toString())
+                .replace("{x}", tile.x.toString())
+                .replace("{y}", tile.y.toString())
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "MidoNav/1.0 (Android offline map builder)")
+                .build()
+            val call = http.newCall(request)
+            call.timeout().timeout(30_000, TimeUnit.MILLISECONDS)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    response.use { resp ->
+                        when {
+                            resp.code == 404 -> if (cont.isActive) cont.resume(null)
+                            !resp.isSuccessful -> if (cont.isActive) {
+                                cont.resumeWithException(
+                                    IOException("HTTP ${resp.code} for tile ${tile.z}/${tile.x}/${tile.y}"),
+                                )
+                            }
+                            else -> if (cont.isActive) cont.resume(resp.body?.bytes())
+                        }
+                    }
+                }
+            })
+        }
+
+    private fun openOrCreateMbTiles(
+        file: File,
+        entry: RegionCatalogEntry,
+        maxZoom: Int,
+        planet: PlanetTiles,
+    ): SQLiteDatabase {
+        if (file.isFile && file.length() > 0) {
+            val existing = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE)
+            val storedVersion = runCatching {
+                existing.rawQuery("SELECT value FROM metadata WHERE name='planet_version'", null).use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+            if (storedVersion == planet.version) return existing
+            existing.close()
+            file.delete()
+        }
+        val db = SQLiteDatabase.openOrCreateDatabase(file.path, null)
+        db.execSQL("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS tiles " +
+                "(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+        )
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS tile_index " +
+                "ON tiles (zoom_level, tile_column, tile_row)",
+        )
+        fun meta(name: String, value: String) {
+            db.execSQL("INSERT OR REPLACE INTO metadata VALUES (?,?)", arrayOf(name, value))
+        }
+        meta("name", entry.name)
+        meta("format", "pbf")
+        meta("bounds", "${entry.minLon},${entry.minLat},${entry.maxLon},${entry.maxLat}")
+        meta(
+            "center",
+            "${(entry.minLon + entry.maxLon) / 2},${(entry.minLat + entry.maxLat) / 2},$maxZoom",
+        )
+        meta("minzoom", "0")
+        meta("maxzoom", maxZoom.toString())
+        meta("planet_version", planet.version)
+        planet.vectorLayersJson?.let { meta("json", it) }
+        return db
+    }
+
+    private fun tileExists(db: SQLiteDatabase, tile: TileCoord): Boolean =
+        db.rawQuery(
+            "SELECT 1 FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1",
+            arrayOf(tile.z.toString(), tile.x.toString(), TileMath.tmsRow(tile.y, tile.z).toString()),
+        ).use { it.moveToFirst() }
+
+    private fun insertTile(db: SQLiteDatabase, tile: TileCoord, data: ByteArray) {
+        val values = ContentValues().apply {
+            put("zoom_level", tile.z)
+            put("tile_column", tile.x)
+            put("tile_row", TileMath.tmsRow(tile.y, tile.z))
+            put("tile_data", data)
+        }
+        db.insertWithOnConflict("tiles", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    private fun writeInstalledMeta(dir: File, meta: PackMeta) {
+        File(dir, INSTALLED_META).writeText(
+            JSONObject()
+                .put("regionId", meta.regionId).put("version", meta.version)
+                .put("dataDate", meta.dataDate).put("sha256", meta.sha256)
+                .put("sizeBytes", meta.sizeBytes).put("tilesFileName", meta.tilesFileName)
+                .put("minLat", meta.minLat).put("minLon", meta.minLon)
+                .put("maxLat", meta.maxLat).put("maxLon", meta.maxLon)
+                .put("maxZoom", meta.maxZoom).put("tileCount", meta.tileCount)
+                .toString(),
+        )
+    }
+
+    private fun activateStaging(staging: File, regionId: String) {
+        val live = regionDir(regionId)
+        val backup = File(regionsRoot, "$regionId.backup")
+        backup.deleteRecursively()
+        val hadPrevious = live.exists()
+        try {
+            if (hadPrevious) check(live.renameTo(backup)) { "could not stash previous region" }
+            check(staging.renameTo(live)) { "could not activate new region" }
+            backup.deleteRecursively()
+        } catch (t: Throwable) {
+            if (hadPrevious && backup.exists() && !live.exists()) backup.renameTo(live)
+            staging.deleteRecursively()
+            throw t
+        }
+    }
 
     private fun partFile(entry: RegionCatalogEntry): File {
         val dir = File(context.cacheDir, "packs").apply { mkdirs() }

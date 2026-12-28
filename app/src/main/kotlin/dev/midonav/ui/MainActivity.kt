@@ -6,24 +6,41 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Directions
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Directions
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Directions
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -37,10 +54,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import dev.midonav.core.locale.AppLanguage
-import kotlinx.coroutines.flow.collectLatest
 
 class MainActivity : ComponentActivity() {
 
@@ -52,6 +72,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         requestRuntimePermissions()
         setContent {
             AppRoot(viewModel)
@@ -73,27 +94,69 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** Premium palette: deep navy + violet accent (spec section 21). */
+/** Modern MidoNav palette: petrol green primary, amber accent, deep navy night. */
 private val LightScheme = lightColorScheme(
-    primary = Color(0xFF6D5DF6),
+    primary = Color(0xFF0E7C66),
     onPrimary = Color.White,
-    secondary = Color(0xFF3E63C8),
-    background = Color(0xFFF4F6FB),
-    onBackground = Color(0xFF0B1D3A),
+    primaryContainer = Color(0xFFBFEFE1),
+    onPrimaryContainer = Color(0xFF06402F),
+    secondary = Color(0xFFF2A93B),
+    onSecondary = Color(0xFF3A2703),
+    secondaryContainer = Color(0xFFFFE3B3),
+    onSecondaryContainer = Color(0xFF5A3D05),
+    tertiary = Color(0xFF4059A8),
+    background = Color(0xFFF5F7FA),
+    onBackground = Color(0xFF0D1B2E),
     surface = Color.White,
-    onSurface = Color(0xFF0B1D3A),
-    surfaceVariant = Color(0xFFE7EBF4),
+    onSurface = Color(0xFF0D1B2E),
+    surfaceVariant = Color(0xFFE8EDF3),
+    onSurfaceVariant = Color(0xFF4A5A70),
+    outline = Color(0xFFC3CEDD),
+    error = Color(0xFFD64545),
 )
 
 private val DarkScheme = darkColorScheme(
-    primary = Color(0xFF9D8CFF),
-    onPrimary = Color(0xFF17102E),
-    secondary = Color(0xFF8FB4FF),
-    background = Color(0xFF0B1220),
-    onBackground = Color(0xFFEAF0FF),
-    surface = Color(0xFF141E33),
-    onSurface = Color(0xFFEAF0FF),
-    surfaceVariant = Color(0xFF1F2C47),
+    primary = Color(0xFF4FD1A5),
+    onPrimary = Color(0xFF06231B),
+    primaryContainer = Color(0xFF0E4A38),
+    onPrimaryContainer = Color(0xFFBFEFE1),
+    secondary = Color(0xFFF2A93B),
+    onSecondary = Color(0xFF3A2703),
+    secondaryContainer = Color(0xFF6B4A0E),
+    onSecondaryContainer = Color(0xFFFFE3B3),
+    tertiary = Color(0xFF9DB4FF),
+    background = Color(0xFF0A1420),
+    onBackground = Color(0xFFEAF2FA),
+    surface = Color(0xFF12202F),
+    onSurface = Color(0xFFEAF2FA),
+    surfaceVariant = Color(0xFF1C2C42),
+    onSurfaceVariant = Color(0xFFA9BACD),
+    outline = Color(0xFF33465E),
+    error = Color(0xFFFF8A80),
+)
+
+private val MidoNavTypography = Typography(
+    headlineMedium = TextStyle(
+        fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp,
+    ),
+    headlineSmall = TextStyle(
+        fontSize = 23.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp,
+    ),
+    titleLarge = TextStyle(fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold),
+    titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+    titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold),
+    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
+    labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+)
+
+private val MidoNavShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(30.dp),
 )
 
 @Composable
@@ -107,6 +170,8 @@ private fun AppRoot(vm: AppViewModel) {
     }
     var tab by remember { mutableIntStateOf(0) }
     var morePage by remember { mutableStateOf<String?>(null) }
+    var searchCategory by remember { mutableStateOf<String?>(null) }
+    var searchNonce by remember { mutableIntStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
     val message by vm.message.collectAsState()
 
@@ -118,59 +183,109 @@ private fun AppRoot(vm: AppViewModel) {
 
     val direction = if (uiLanguage.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr
     androidx.compose.runtime.CompositionLocalProvider(LocalLayoutDirection provides direction) {
-        MaterialTheme(colorScheme = if (dark) DarkScheme else LightScheme) {
+        MaterialTheme(
+            colorScheme = if (dark) DarkScheme else LightScheme,
+            typography = MidoNavTypography,
+            shapes = MidoNavShapes,
+        ) {
             Scaffold(
-                snackbarHost = { SnackbarHost(snackbar) },
+                containerColor = MaterialTheme.colorScheme.background,
+                snackbarHost = {
+                    SnackbarHost(snackbar) { data ->
+                        Snackbar(
+                            snackbarData = data,
+                            shape = RoundedCornerShape(18.dp),
+                            containerColor = MaterialTheme.colorScheme.inverseSurface,
+                            contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        )
+                    }
+                },
                 bottomBar = {
-                    NavigationBar {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 4.dp,
+                    ) {
                         val tabs = listOf(
-                            Triple(0, { Icons.Filled.Map }, tabLabel(uiLanguage, "map")),
-                            Triple(1, { Icons.Filled.Search }, tabLabel(uiLanguage, "search")),
-                            Triple(2, { Icons.Filled.Directions }, tabLabel(uiLanguage, "route")),
-                            Triple(3, { Icons.Filled.Download }, tabLabel(uiLanguage, "offline")),
-                            Triple(4, { Icons.Filled.MoreHoriz }, tabLabel(uiLanguage, "more")),
+                            Triple(0, Icons.Outlined.Map, tabLabel(uiLanguage, "map")),
+                            Triple(1, Icons.Outlined.Search, tabLabel(uiLanguage, "search")),
+                            Triple(2, Icons.Outlined.Directions, tabLabel(uiLanguage, "route")),
+                            Triple(3, Icons.Outlined.Download, tabLabel(uiLanguage, "offline")),
+                            Triple(4, Icons.Outlined.MoreHoriz, tabLabel(uiLanguage, "more")),
+                        )
+                        val selectedIcons = listOf(
+                            Icons.Filled.Map, Icons.Filled.Search, Icons.Filled.Directions,
+                            Icons.Filled.Download, Icons.Filled.MoreHoriz,
                         )
                         for ((index, icon, label) in tabs) {
+                            val selected = tab == index && (index != 4 || morePage != null)
                             NavigationBarItem(
-                                selected = tab == index && (index != 4 || morePage != null),
+                                selected = selected,
                                 onClick = {
                                     tab = index
                                     if (index != 4) morePage = null
                                 },
-                                icon = { Icon(icon(), contentDescription = label) },
-                                label = { Text(label) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) selectedIcons[index] else icon,
+                                        contentDescription = label,
+                                    )
+                                },
+                                label = { Text(label, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                ),
                             )
                         }
                     }
                 },
             ) { padding ->
                 androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
-                    when (tab) {
-                        0 -> MapScreen(vm)
-                        1 -> SearchScreen(vm)
-                        2 -> RouteScreen(vm, onNavigate = { tab = 0 })
-                        3 -> OfflineScreen(vm)
-                        else -> when (morePage) {
-                            null -> MoreScreen(
-                                uiLanguage,
-                                onOpen = { morePage = it },
+                    AnimatedContent(
+                        targetState = tab to morePage,
+                        transitionSpec = {
+                            (fadeIn() + slideInHorizontally { it / 3 }) togetherWith
+                                (fadeOut() + slideOutHorizontally { -it / 3 })
+                        },
+                        label = "tab",
+                    ) { (currentTab, currentPage) ->
+                        when (currentTab) {
+                            0 -> MapScreen(
+                                vm,
+                                onOpenSearch = { cat ->
+                                    searchCategory = cat
+                                    searchNonce++
+                                    tab = 1
+                                },
+                                onOpenRoute = { tab = 2 },
+                                onOpenOffline = { tab = 3 },
                             )
-                            "favorites" -> FavoritesScreen(vm)
-                            "saved" -> SavedRoutesScreen(vm)
-                            "updates" -> UpdatesScreen(vm)
-                            "stats" -> StatsScreen(vm)
-                            "settings" -> SettingsScreen(vm)
-                            "report" -> ReportScreen(vm)
-                            else -> MoreScreen(uiLanguage, onOpen = { morePage = it })
+                            1 -> SearchScreen(
+                                vm,
+                                initialCategory = searchCategory,
+                                nonce = searchNonce,
+                                onOpenRoute = { tab = 2 },
+                            )
+                            2 -> RouteScreen(vm, onNavigate = { tab = 0 })
+                            3 -> OfflineScreen(vm)
+                            else -> when (currentPage) {
+                                null -> MoreScreen(uiLanguage, onOpen = { morePage = it })
+                                "favorites" -> FavoritesScreen(vm)
+                                "saved" -> SavedRoutesScreen(vm)
+                                "updates" -> UpdatesScreen(vm)
+                                "stats" -> StatsScreen(vm)
+                                "settings" -> SettingsScreen(vm)
+                                "report" -> ReportScreen(vm)
+                                else -> MoreScreen(uiLanguage, onOpen = { morePage = it })
+                            }
                         }
                     }
                 }
             }
         }
-    }
-
-    LaunchedEffect(Unit) {
-        vm.navState.collectLatest { /* presence drives the map HUD via its own collection */ }
     }
 }
 

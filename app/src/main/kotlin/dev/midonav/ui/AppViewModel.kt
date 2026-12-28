@@ -21,6 +21,7 @@ import dev.midonav.offline.OsmNotesReporter
 import dev.midonav.offline.RegionCatalog
 import dev.midonav.offline.RegionCatalogEntry
 import dev.midonav.offline.RegionManager
+import dev.midonav.offline.TileMath
 import dev.midonav.routing.RoutePlanner
 import dev.midonav.routing.RouteResult
 import dev.midonav.routing.loader.CompactGraphFormat
@@ -46,7 +47,9 @@ import dev.midonav.storage.TripRepository
 import dev.midonav.storage.clearAllPersonalData
 import dev.midonav.updates.UpdateChecker
 import dev.midonav.updates.UpdateKit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +62,15 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 
+/** UI state of one running tile-region download. */
+data class TileDownloadUi(
+    val fraction: Float,
+    val doneTiles: Int,
+    val totalTiles: Int,
+    val downloadedBytes: Long,
+    val maxZoom: Int,
+)
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val db = MidoNavDatabase.get(app)
@@ -68,7 +80,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    val regionManager = RegionManager(app, OkHttpDownloadClient(http), db.regions())
+    val regionManager = RegionManager(app, OkHttpDownloadClient(http), db.regions(), http)
     private val locationProvider = GpsLocationProvider(app)
     private val favoritesRepo = FavoritesRepository(db.favorites())
     private val historyRepo = SearchHistoryRepository(db.history())
@@ -107,8 +119,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _activeRoute = MutableStateFlow<RouteResult?>(null)
     val activeRoute: StateFlow<RouteResult?> = _activeRoute
 
-    private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
-    val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress
+    /** Destination handed over from search/map to the route planner. */
+    private val _routeDestination = MutableStateFlow<Pair<LatLng, String>?>(null)
+    val routeDestination: StateFlow<Pair<LatLng, String>?> = _routeDestination
+
+    fun setRouteDestination(point: LatLng, label: String) {
+        _routeDestination.value = point to label
+    }
+
+    private val _tileDownloads = MutableStateFlow<Map<String, TileDownloadUi>>(emptyMap())
+    val tileDownloads: StateFlow<Map<String, TileDownloadUi>> = _tileDownloads
+
+    private val downloadJobs = mutableMapOf<String, Job>()
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
@@ -185,30 +207,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- downloads ----------
 
-    fun downloadRegion(entry: RegionCatalogEntry) {
-        if (_downloadProgress.value.containsKey(entry.id)) return
-        viewModelScope.launch {
-            _downloadProgress.value = _downloadProgress.value + (entry.id to 0f)
-            regionManager.downloadRegion(entry).collect { progress ->
-                when (progress) {
-                    is DownloadProgress.Running ->
-                        _downloadProgress.value = _downloadProgress.value + (entry.id to progress.fraction)
-                    is DownloadProgress.Done -> {
-                        _downloadProgress.value = _downloadProgress.value - entry.id
-                        graphCache.remove(entry.id)
-                        placeIndexRegionId = null
-                        _message.value = "${entry.name} downloaded"
-                    }
-                    is DownloadProgress.Failed -> {
-                        _downloadProgress.value = _downloadProgress.value - entry.id
-                        _message.value = "Download failed: ${progress.error.message}"
-                    }
+    // --- tile region downloads (assembled on-device from OpenFreeMap) ---
+
+    fun tileCount(entry: RegionCatalogEntry, maxZoom: Int): Int = TileMath.count(entry, maxZoom)
+    fun suggestedZoom(entry: RegionCatalogEntry): Int = TileMath.suggestedMaxZoom(entry)
+    fun estimatedBytes(entry: RegionCatalogEntry, maxZoom: Int): Long =
+        TileMath.estimateBytes(TileMath.count(entry, maxZoom))
+
+    fun surroundingsEntry(): RegionCatalogEntry? =
+        _location.value?.position?.let { RegionCatalog.surroundings(it.latitude, it.longitude) }
+
+    fun downloadRegion(entry: RegionCatalogEntry) =
+        startTileDownload(entry, suggestedZoom(entry))
+
+    fun startTileDownload(entry: RegionCatalogEntry, maxZoom: Int) {
+        if (downloadJobs[entry.id]?.isActive == true) return
+        val job = viewModelScope.launch {
+            val german = preferences.uiLanguage.first() == AppLanguage.DE
+            _tileDownloads.value = _tileDownloads.value + (
+                entry.id to TileDownloadUi(
+                    fraction = 0f, doneTiles = 0,
+                    totalTiles = TileMath.count(entry, maxZoom),
+                    downloadedBytes = 0L, maxZoom = maxZoom,
+                )
+                )
+            try {
+                val meta = regionManager.downloadRegionTiles(entry, maxZoom) { p ->
+                    _tileDownloads.value = _tileDownloads.value + (
+                        entry.id to TileDownloadUi(
+                            fraction = p.fraction, doneTiles = p.doneTiles,
+                            totalTiles = p.totalTiles, downloadedBytes = p.downloadedBytes,
+                            maxZoom = maxZoom,
+                        )
+                        )
                 }
+                graphCache.remove(entry.id)
+                placeIndexRegionId = null
+                _message.value = if (german) {
+                    "${entry.name} heruntergeladen (${meta.tileCount} Kacheln, Zoom bis ${meta.maxZoom}) — Offline-Karte aktiv"
+                } else {
+                    "${entry.name} downloaded (${meta.tileCount} tiles, zoom up to ${meta.maxZoom}) — offline map active"
+                }
+            } catch (e: CancellationException) {
+                _message.value = if (german) {
+                    "Download von ${entry.name} pausiert — erneut starten lädt nur den Rest"
+                } else {
+                    "Download of ${entry.name} paused — restart to fetch the remainder"
+                }
+                throw e
+            } catch (e: Exception) {
+                _message.value = if (german) {
+                    "Download fehlgeschlagen: ${e.message}"
+                } else {
+                    "Download failed: ${e.message}"
+                }
+            } finally {
+                _tileDownloads.value = _tileDownloads.value - entry.id
+                downloadJobs.remove(entry.id)
             }
         }
+        downloadJobs[entry.id] = job
+    }
+
+    fun cancelDownload(regionId: String) {
+        downloadJobs[regionId]?.cancel()
     }
 
     fun deleteRegion(entry: RegionCatalogEntry) {
+        downloadJobs[entry.id]?.cancel()
         viewModelScope.launch {
             regionManager.deleteRegion(entry.id)
             graphCache.remove(entry.id)
@@ -237,8 +303,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         dev.midonav.core.connectivity.ConnectivityMonitor(getApplication()).current().isWifi
     }.getOrDefault(false)
 
+    /** Online routing/search data may only flow over unmetered links unless the user opted into mobile downloads. */
+    private suspend fun onlineRoutingAllowed(): Boolean {
+        val state = runCatching {
+            dev.midonav.core.connectivity.ConnectivityMonitor(getApplication()).current()
+        }.getOrNull() ?: return false
+        if (!state.available) return false
+        return !state.isMetered || preferences.downloadOnMobile.first()
+    }
+
     fun clearSearchResults() {
         _searchResults.value = emptyList()
+    }
+
+    /**
+     * Category quick-search from the map screen chips (fuel, parking, …).
+     * Uses the offline index when present; otherwise asks Photon with a
+     * localized category keyword near the current position.
+     */
+    fun searchNearbyCategory(category: String) {
+        viewModelScope.launch {
+            val near = _location.value?.position
+            val index = ensurePlaceIndex()
+            val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
+            val lang = preferences.uiLanguage.first().code
+            val onlineEnabled = preferences.onlineSearch.first() &&
+                (isOnWifi() || preferences.downloadOnMobile.first())
+            _searchResults.value = if (index != null) {
+                SearchService({ index }, photon)
+                    .search("", near, category, null, onlineEnabled, lang)
+            } else {
+                SearchService({ null }, photon)
+                    .search(categoryKeyword(category), near, null, null, onlineEnabled, lang)
+            }
+        }
+    }
+
+    private fun categoryKeyword(category: String): String = when (category) {
+        PlaceCategory.FUEL -> "Tankstelle"
+        PlaceCategory.PARKING -> "Parkplatz"
+        PlaceCategory.CHARGING -> "Elektroauto Ladestation"
+        PlaceCategory.RESTAURANT -> "Restaurant"
+        PlaceCategory.CAFE -> "Café"
+        PlaceCategory.HOSPITAL -> "Krankenhaus"
+        PlaceCategory.PHARMACY -> "Apotheke"
+        PlaceCategory.HOTEL -> "Hotel"
+        PlaceCategory.STATION -> "Bahnhof"
+        PlaceCategory.AIRPORT -> "Flughafen"
+        PlaceCategory.ATTRACTION -> "Sehenswürdigkeit"
+        PlaceCategory.SHOP -> "Geschäft"
+        else -> category
     }
 
     // ---------- routing ----------
@@ -260,12 +374,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         includeChargingStop: Boolean,
     ) {
         viewModelScope.launch {
+            val german = preferences.uiLanguage.first() == AppLanguage.DE
             val graph = ensureGraphFor(from)
-            if (graph == null) {
-                _routes.value = emptyList()
-                _message.value = "No route data for this area — download a region first"
-                return@launch
-            }
             val lang = preferences.voiceLanguage.first()
             val profile = VehicleProfile.forVehicle(
                 vehicleType(mode),
@@ -273,33 +383,85 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 preferences.avoidTolls.first(),
                 preferences.avoidFerries.first(),
             )
-            val planner = RoutePlanner(graph)
-            val allStops = listOf(from) + stops
             val loadedIndex = if (includeChargingStop) ensurePlaceIndex() else null
+            var usedOnlineRouting = false
 
-            val results = withContext(Dispatchers.Default) {
+            val results: List<RouteResult> = if (graph != null) {
+                // Offline routing from the downloaded region graph (preferred).
+                val planner = RoutePlanner(graph)
+                val allStops = listOf(from) + stops
+                withContext(Dispatchers.Default) {
+                    if (includeChargingStop && allStops.size >= 2) {
+                        // EV: insert the charging station nearest the route midpoint.
+                        val mid = allStops[allStops.size / 2]
+                        val charger = loadedIndex?.nearby(PlaceCategory.CHARGING, mid, 30_000.0)?.firstOrNull()
+                        val withCharger = if (charger != null) {
+                            allStops.dropLast(1) + charger.position + allStops.last()
+                        } else {
+                            allStops
+                        }
+                        planLegsOrNull(planner, withCharger, profile, strategy, lang)
+                            ?.let { listOf(combineLegs(it)) } ?: emptyList()
+                    } else if (allStops.size == 2) {
+                        planner.alternatives(allStops[0], allStops[1], profile, strategy, lang, count = 2)
+                    } else {
+                        planLegsOrNull(planner, allStops, profile, strategy, lang)
+                            ?.let { listOf(combineLegs(it)) } ?: emptyList()
+                    }
+                }
+            } else if (onlineRoutingAllowed()) {
+                // Online fallback via public OSM/OSRM services so routing also
+                // works before any region pack has been downloaded.
+                usedOnlineRouting = true
+                val allStops = (listOf(from) + stops).toMutableList()
                 if (includeChargingStop && allStops.size >= 2) {
-                    // EV: insert the charging station nearest the route midpoint.
                     val mid = allStops[allStops.size / 2]
                     val charger = loadedIndex?.nearby(PlaceCategory.CHARGING, mid, 30_000.0)?.firstOrNull()
-                    val withCharger = if (charger != null) {
-                        allStops.dropLast(1) + charger.position + allStops.last()
-                    } else {
-                        allStops
+                    if (charger != null) {
+                        allStops.add(allStops.lastIndex, charger.position)
                     }
-                    planLegsOrNull(planner, withCharger, profile, strategy, lang)
-                        ?.let { listOf(combineLegs(it)) } ?: emptyList()
-                } else if (allStops.size == 2) {
-                    planner.alternatives(allStops[0], allStops[1], profile, strategy, lang, count = 2)
-                } else {
-                    planLegsOrNull(planner, allStops, profile, strategy, lang)
-                        ?.let { listOf(combineLegs(it)) } ?: emptyList()
                 }
+                withContext(Dispatchers.IO) {
+                    val legs = mutableListOf<RouteResult>()
+                    var failed = false
+                    for (i in 0 until allStops.size - 1) {
+                        val leg = OsrmRouter.route(http, allStops[i], allStops[i + 1], mode)
+                        if (leg == null) {
+                            failed = true
+                            break
+                        }
+                        legs.add(leg)
+                    }
+                    if (failed || legs.isEmpty()) emptyList() else listOf(combineLegs(legs))
+                }
+            } else {
+                _routes.value = emptyList()
+                _activeRoute.value = null
+                _message.value = if (german) {
+                    "Keine Routendaten für dieses Gebiet — lade eine Region herunter oder gehe online"
+                } else {
+                    "No route data for this area — download a region first or go online"
+                }
+                return@launch
             }
             _routes.value = results
             _activeRoute.value = results.firstOrNull()
-            if (results.isEmpty()) _message.value = "No route found"
-            else _message.value = "Route with ${results.size} option(s) ready"
+            if (results.isEmpty()) {
+                _message.value = if (usedOnlineRouting) {
+                    if (german) "Online-Routenberechnung fehlgeschlagen — Verbindung prüfen"
+                    else "Online route calculation failed — check your connection"
+                } else if (german) {
+                    "Keine Route gefunden"
+                } else {
+                    "No route found"
+                }
+            } else {
+                _message.value = if (german) {
+                    "Route gefunden: ${results.size} Option(en)${if (usedOnlineRouting) " (online berechnet)" else ""}"
+                } else {
+                    "Route with ${results.size} option(s) ready${if (usedOnlineRouting) " (calculated online)" else ""}"
+                }
+            }
         }
     }
 
@@ -343,6 +505,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _activeRoute.value = route
     }
 
+    fun clearActiveRoute() {
+        _activeRoute.value = null
+        _routes.value = emptyList()
+    }
+
     fun saveCurrentRoute(name: String, mode: String, waypoints: List<LatLng>) {
         val route = _activeRoute.value ?: return
         viewModelScope.launch {
@@ -375,12 +542,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (now - lastRerouteAt < 20_000) return
         lastRerouteAt = now
         val goal = route.points.lastOrNull() ?: return
-        val graph = ensureGraphFor(fix.position) ?: return
         val lang = preferences.voiceLanguage.first()
         val profile = VehicleProfile.forVehicle(vehicleType(NavigationController.mode))
-        val replanned = withContext(Dispatchers.Default) {
-            RoutePlanner(graph).route(fix.position, goal, profile, RouteStrategy.FASTEST, lang)
-        } ?: return
+        val graph = ensureGraphFor(fix.position)
+        val replanned = (if (graph != null) {
+            withContext(Dispatchers.Default) {
+                RoutePlanner(graph).route(fix.position, goal, profile, RouteStrategy.FASTEST, lang)
+            }
+        } else if (onlineRoutingAllowed()) {
+            withContext(Dispatchers.IO) {
+                OsrmRouter.route(http, fix.position, goal, NavigationController.mode)
+            }
+        } else {
+            null
+        }) ?: return
         NavigationController.begin(replanned, NavigationController.mode)
         _activeRoute.value = replanned
         _message.value = "Route recalculated"

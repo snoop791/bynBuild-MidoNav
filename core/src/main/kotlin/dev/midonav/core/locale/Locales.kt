@@ -30,7 +30,12 @@ enum class AppLanguage(
 
     companion object {
         fun fromCode(code: String?): AppLanguage =
-            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: EN
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+                // No stored choice yet: follow the device language (e.g. a
+                // phone set to Deutsch starts with German UI) instead of
+                // always falling back to English.
+                ?: entries.firstOrNull { it.code.equals(Locale.getDefault().language, ignoreCase = true) }
+                ?: EN
 
         val rtlCodes: Set<String> = entries.filter { it.rtl }.map { it.code }.toSet()
     }

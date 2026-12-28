@@ -24,7 +24,7 @@ androidxJunit = "1.2.1"
 espresso = "3.6.1"
 ksp = "2.0.21-1.0.28"
 detekt = "1.23.6"
-appVersion = "1.0.0"
+appVersion = "1.1.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
