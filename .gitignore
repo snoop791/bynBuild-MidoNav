@@ -1,0 +1,55 @@
+# Built application files
+*.apk
+*.aar
+*.ap_
+*.aab
+
+# Files for the ART/Dalvik VM
+*.dex
+
+# Java class files
+*.class
+
+# Generated files
+bin/
+gen/
+out/
+release/
+
+# Gradle files
+.gradle/
+build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local configuration files (SDK, signing, secrets)
+local.properties
+keystore.properties
+*.jks
+*.keystore
+signing.properties
+
+# Log/OS files
+*.log
+
+# Android Studio / IntelliJ
+*.iml
+.idea/
+.DS_Store
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Maps & routing data (user downloaded at runtime)
+midonav_maps/
+*.mbtiles
+*.pmtiles
+*.gh/
+
+# Kotlin
+*.kotlin/
+
+# CI artifacts
+artifacts/
