@@ -25,11 +25,18 @@ android {
             // keystore via keystore.properties (see documentation/BUILD.md).
             val propsFile = rootProject.file("keystore.properties")
             if (propsFile.exists()) {
-                val props = java.util.Properties().apply { load(propsFile.inputStream()) }
-                storeFile = file(props.getProperty("storeFile"))
-                storePassword = props.getProperty("storePassword")
-                keyAlias = props.getProperty("keyAlias")
-                keyPassword = props.getProperty("keyPassword")
+                // Manual key=value parsing: java.util.Properties cannot be
+                // referenced directly in Gradle Kotlin DSL scripts because
+                // `java` resolves to the Java plugin extension.
+                val props = mutableMapOf<String, String>()
+                propsFile.forEachLine { line ->
+                    val parts = line.split("=", limit = 2)
+                    if (parts.size == 2) props[parts[0].trim()] = parts[1].trim()
+                }
+                storeFile = props["storeFile"]?.let { file(it) }
+                storePassword = props["storePassword"]
+                keyAlias = props["keyAlias"]
+                keyPassword = props["keyPassword"]
             }
         }
     }

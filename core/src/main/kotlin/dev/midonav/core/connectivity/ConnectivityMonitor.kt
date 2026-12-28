@@ -29,15 +29,7 @@ class ConnectivityMonitor(private val context: Context) {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
 
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = emitCurrent()
-            override fun onLost(network: Network) = emitCurrent()
-            override fun onCapabilitiesChanged(
-                network: Network,
-                caps: NetworkCapabilities,
-            ) = emitCurrent()
-        }
-
+        // Declared before the callback: local functions must precede their uses.
         fun emitCurrent() {
             val active = cm.activeNetwork
             val caps = active?.let { cm.getNetworkCapabilities(it) }
@@ -46,6 +38,15 @@ class ConnectivityMonitor(private val context: Context) {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
             val isMetered = caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) } ?: true
             trySend(ConnectivityState(available, isWifi, isMetered && available))
+        }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = emitCurrent()
+            override fun onLost(network: Network) = emitCurrent()
+            override fun onCapabilitiesChanged(
+                network: Network,
+                caps: NetworkCapabilities,
+            ) = emitCurrent()
         }
 
         cm.registerNetworkCallback(request, callback)

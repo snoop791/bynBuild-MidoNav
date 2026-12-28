@@ -12,7 +12,11 @@ plugins {
     alias(libs.plugins.detekt) apply false
 }
 
+// Captured outside allprojects: the `libs` catalog accessor is not
+// available inside the allprojects closure.
+val appVersionName: String = libs.versions.appVersion.get()
+
 allprojects {
     group = "dev.midonav"
-    version = libs.versions.appVersion.get()
+    version = appVersionName
 }

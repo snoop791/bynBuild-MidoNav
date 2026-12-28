@@ -47,8 +47,10 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.retrofit.kotlinx.serialization)
     implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.androidx.datastore.preferences)
-    implementation(libs.androidx.datastore.core)
+    // api (not implementation): AppPreferences.Keys exposes Preferences.Key
+    // types in its public API, so consumers need DataStore on their classpath.
+    api(libs.androidx.datastore.preferences)
+    api(libs.androidx.datastore.core)
 
     testImplementation(libs.junit)
     testImplementation(libs.mockk)

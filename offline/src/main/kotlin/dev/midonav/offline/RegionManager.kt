@@ -212,7 +212,7 @@ class RegionManager(
         }.getOrElse {
             throw IllegalStateException("pack is signed but the bundled update key is missing")
         }
-        val verifier = SignatureVerifier.fromPem(pem)
+        val verifier = SignatureVerifier(SignatureVerifier.fromPem(pem))
         zip.inputStream().use { stream ->
             require(verifier.verify(stream, signature)) { "pack signature verification failed" }
         }

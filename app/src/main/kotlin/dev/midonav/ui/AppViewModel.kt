@@ -288,6 +288,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         allStops
                     }
                     planLegsOrNull(planner, withCharger, profile, strategy, lang)
+                        ?.let { listOf(combineLegs(it)) } ?: emptyList()
                 } else if (allStops.size == 2) {
                     planner.alternatives(allStops[0], allStops[1], profile, strategy, lang, count = 2)
                 } else {
