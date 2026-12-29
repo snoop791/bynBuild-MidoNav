@@ -14,6 +14,7 @@ import dev.midonav.core.security.checksumMatches
 import dev.midonav.storage.InstalledRegion
 import dev.midonav.storage.RegionDao
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -250,6 +251,17 @@ class RegionManager(
             runCatching { fetchPlaces(entry)?.let { File(staging, "places.json").writeText(it.toString()) } }
             runCatching { fetchGraph(entry)?.let { File(staging, "graph.json").writeText(it.toString()) } }
         }
+        if (!File(staging, "places.json").isFile && bboxAreaKm2(entry) > 2000.0) {
+            // Large regions: stream the catalog's Geofabrik PBF extract and
+            // pull the search index straight out of it (single HTTPS stream,
+            // no temp file). This is what makes offline search work after
+            // downloading a whole state/country, not just the surroundings.
+            runCatching { fetchPlacesFromPbf(entry, staging) }
+        }
+        if (!File(staging, "places.json").isFile) {
+            // Last resort: derive places from the vector tiles just downloaded.
+            runCatching { buildPlacesFromMvt(dbFile, staging) }
+        }
 
         val sha = Hashing.sha256(dbFile)
         val meta = PackMeta(
@@ -332,50 +344,54 @@ class RegionManager(
             val lat = if (center != null) center.optDouble("lat", Double.NaN) else el.optDouble("lat", Double.NaN)
             val lon = if (center != null) center.optDouble("lon", Double.NaN) else el.optDouble("lon", Double.NaN)
             if (lat.isNaN() || lon.isNaN()) continue
-            val tags = el.optJSONObject("tags") ?: continue
-            fun tag(key: String): String = tags.optString(key).ifBlank { "" }
-            val street = tag("addr:street").takeIf { it.isNotBlank() }
-            val houseNumber = tag("addr:housenumber").takeIf { it.isNotBlank() }
-            val name = tag("name").ifBlank {
-                listOfNotNull(street, houseNumber).joinToString(" ")
-            }.ifBlank { tag("operator") }
-            if (name.isBlank()) continue
-            val place = JSONObject()
-                .put("id", "${el.optString("type")}/${el.optLong("id")}")
-                .put("name", name)
-                .put("category", overpassCategory(tags))
-                .put("lat", lat)
-                .put("lon", lon)
-            street?.let { place.put("street", it) }
-            houseNumber?.let { place.put("houseNumber", it) }
-            listOf("addr:city", "addr:town", "addr:village").firstNotNullOfOrNull { tag(it).takeIf { s -> s.isNotBlank() } }
-                ?.let { place.put("city", it) }
-            tag("addr:postcode").takeIf { it.isNotBlank() }?.let { place.put("postcode", it) }
-            tag("operator").takeIf { it.isNotBlank() }?.let { place.put("operator", it) }
-            tag("phone").ifBlank { tag("contact:phone") }.takeIf { it.isNotBlank() }?.let { place.put("phone", it) }
-            tag("website").ifBlank { tag("contact:website") }.takeIf { it.isNotBlank() }?.let { place.put("website", it) }
-            places.put(place)
+            val tagsJson = el.optJSONObject("tags") ?: continue
+            val tags = HashMap<String, String>()
+            tagsJson.keys().forEach { k -> tags[k] = tagsJson.optString(k) }
+            placeJson("${el.optString("type")}/${el.optLong("id")}", lat, lon, tags)?.let { places.put(it) }
         }
         return places.takeIf { it.length() > 0 }
     }
 
-    private fun overpassCategory(tags: JSONObject): String {
-        fun tag(key: String): String = tags.optString(key)
-        return when (tag("amenity")) {
-            "fuel" -> "fuel"
-            "parking" -> "parking"
-            "restaurant", "fast_food" -> "restaurant"
-            "cafe" -> "cafe"
-            "hospital" -> "hospital"
-            "pharmacy" -> "pharmacy"
-            "charging_station" -> "charging_station"
-            else -> when {
-                tag("tourism") == "hotel" -> "hotel"
-                tag("railway") == "station" -> "station"
-                tag("aeroway") == "aerodrome" -> "airport"
-                tag("shop").isNotBlank() -> "shop"
-                else -> "address"
-            }
+    private fun placeJson(id: String, lat: Double, lon: Double, tags: Map<String, String>): JSONObject? {
+        fun tag(key: String): String = tags[key] ?: ""
+        val street = tag("addr:street").takeIf { it.isNotBlank() }
+        val houseNumber = tag("addr:housenumber").takeIf { it.isNotBlank() }
+        val name = tag("name").ifBlank {
+            listOfNotNull(street, houseNumber).joinToString(" ")
+        }.ifBlank { tag("operator") }
+        if (name.isBlank()) return null
+        val place = JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("category", categoryOf(tags))
+            .put("lat", lat)
+            .put("lon", lon)
+        street?.let { place.put("street", it) }
+        houseNumber?.let { place.put("houseNumber", it) }
+        listOf("addr:city", "addr:town", "addr:village")
+            .firstNotNullOfOrNull { tag(it).takeIf { s -> s.isNotBlank() } }
+            ?.let { place.put("city", it) }
+        tag("addr:postcode").takeIf { it.isNotBlank() }?.let { place.put("postcode", it) }
+        tag("operator").takeIf { it.isNotBlank() }?.let { place.put("operator", it) }
+        tag("phone").ifBlank { tag("contact:phone") }.takeIf { it.isNotBlank() }?.let { place.put("phone", it) }
+        tag("website").ifBlank { tag("contact:website") }.takeIf { it.isNotBlank() }?.let { place.put("website", it) }
+        return place
+    }
+
+    private fun categoryOf(tags: Map<String, String>): String = when (tags["amenity"]) {
+        "fuel" -> "fuel"
+        "parking" -> "parking"
+        "restaurant", "fast_food" -> "restaurant"
+        "cafe" -> "cafe"
+        "hospital" -> "hospital"
+        "pharmacy" -> "pharmacy"
+        "charging_station" -> "charging_station"
+        else -> when {
+            tags["tourism"] == "hotel" -> "hotel"
+            tags["railway"] == "station" -> "station"
+            tags["aeroway"] == "aerodrome" -> "airport"
+            !tags["shop"].isNullOrBlank() -> "shop"
+            else -> "address"
         }
     }
 
@@ -498,6 +514,92 @@ class RegionManager(
         "DE:urban" -> 50.0
         "walk" -> 5.0
         else -> raw.toDoubleOrNull() ?: 0.0
+    }
+
+    /**
+     * Streams the catalog entry's Geofabrik PBF extract and extracts a search
+     * index (places.json) for large regions where Overpass would be too big.
+     */
+    private suspend fun fetchPlacesFromPbf(entry: RegionCatalogEntry, stagingDir: File): Boolean =
+        withContext(Dispatchers.IO) {
+            if (entry.sourcePbfUrl.isBlank()) return@withContext false
+            val request = Request.Builder()
+                .url(entry.sourcePbfUrl)
+                .header("User-Agent", "MidoNav/1.1.0 (Android offline data builder)")
+                .build()
+            val parentJob = coroutineContext[Job]
+            val places = http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("PBF HTTP ${response.code}")
+                val stream = response.body?.byteStream()?.buffered()
+                    ?: throw IOException("PBF empty answer")
+                OsmPbfParser.parsePlaces(stream, maxPlaces = 150_000) {
+                    parentJob?.isActive == true
+                }
+            }
+            if (places.isEmpty()) return@withContext false
+            val arr = JSONArray()
+            places.forEachIndexed { idx, p ->
+                placeJson("pbf/$idx", p.lat, p.lon, p.tags)?.let { arr.put(it) }
+            }
+            if (arr.length() == 0) return@withContext false
+            File(stagingDir, "places.json").writeText(arr.toString())
+            true
+        }
+
+    /**
+     * Builds (or rebuilds) places.json for an installed region from its
+     * downloaded vector tiles. Used lazily on first offline search for
+     * regions that were downloaded as tiles only.
+     */
+    suspend fun buildPlacesFromTilesIfMissing(regionId: String): Boolean = withContext(Dispatchers.IO) {
+        if (placesFile(regionId) != null) return@withContext true
+        val tiles = tilesFile(regionId) ?: return@withContext false
+        buildPlacesFromMvt(tiles, regionDir(regionId))
+    }
+
+    private suspend fun buildPlacesFromMvt(dbFile: File, outDir: File): Boolean = withContext(Dispatchers.IO) {
+        if (!dbFile.isFile) return@withContext false
+        val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
+        try {
+            var maxZoom = -1
+            db.rawQuery("SELECT MAX(zoom_level) FROM tiles", null).use { c ->
+                if (c.moveToFirst()) maxZoom = c.getInt(0)
+            }
+            if (maxZoom < 0) return@withContext false
+            val seen = HashSet<String>()
+            val arr = JSONArray()
+            db.rawQuery(
+                "SELECT tile_column, tile_row, tile_data FROM tiles WHERE zoom_level = ?",
+                arrayOf(maxZoom.toString()),
+            ).use { cursor ->
+                while (cursor.moveToNext() && arr.length() < 80_000) {
+                    val tx = cursor.getInt(0)
+                    val tmsRow = cursor.getInt(1)
+                    val ty = (1 shl maxZoom) - 1 - tmsRow
+                    val data = cursor.getBlob(2) ?: continue
+                    for (p in MvtParser.parseTilePlaces(data, maxZoom, tx, ty)) {
+                        val key = "${p.name.lowercase()}|" +
+                            "${kotlin.math.round(p.lat * 10000)}|${kotlin.math.round(p.lon * 10000)}"
+                        if (!seen.add(key)) continue
+                        val o = JSONObject()
+                            .put("id", "mvt/${seen.size}")
+                            .put("name", p.name)
+                            .put("category", p.category)
+                            .put("lat", p.lat)
+                            .put("lon", p.lon)
+                        p.street?.let { o.put("street", it) }
+                        p.houseNumber?.let { o.put("houseNumber", it) }
+                        arr.put(o)
+                        if (arr.length() >= 80_000) break
+                    }
+                }
+            }
+            if (arr.length() == 0) return@withContext false
+            File(outDir, "places.json").writeText(arr.toString())
+            true
+        } finally {
+            db.close()
+        }
     }
 
     private fun fetchPlanetTiles(): PlanetTiles {

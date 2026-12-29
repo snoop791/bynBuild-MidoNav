@@ -274,7 +274,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ?: regionManager.installedMetas().firstOrNull()
             ?: return@withContext null
         if (placeIndexRegionId == meta.regionId) return@withContext placeIndex
-        val file = regionManager.placesFile(meta.regionId) ?: return@withContext null
+        var file = regionManager.placesFile(meta.regionId)
+        if (file == null) {
+            // Region was downloaded as tiles only (e.g. a whole state):
+            // build the search index from the downloaded tiles themselves.
+            try {
+                regionManager.buildPlacesFromTilesIfMissing(meta.regionId)
+            } catch (e: Exception) {
+                // fall through to the null check below
+            }
+            file = regionManager.placesFile(meta.regionId)
+        }
+        if (file == null) return@withContext null
         val places = runCatching {
             Json { ignoreUnknownKeys = true }.decodeFromString<List<Place>>(file.readText())
         }.getOrDefault(emptyList())

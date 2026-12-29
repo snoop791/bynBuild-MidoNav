@@ -94,6 +94,8 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Work
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.material3.HorizontalDivider
 import android.speech.RecognizerIntent
@@ -145,7 +147,10 @@ fun SearchScreen(
     val installed by vm.installedRegions.collectAsState()
     val location by vm.location.collectAsState()
     val hasOfflinePlaces = remember(installed) {
-        vm.regionManager.installedMetas().any { vm.regionManager.placesFile(it.regionId) != null }
+        // Places either exist already or can be built from the downloaded tiles.
+        vm.regionManager.installedMetas().any {
+            vm.regionManager.placesFile(it.regionId) != null || vm.regionManager.tilesFile(it.regionId) != null
+        }
     }
 
     LaunchedEffect(nonce) {
@@ -226,7 +231,7 @@ fun SearchScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text(l(lang, "Ort, Adresse, PLZ, Firma …", "Place, address, postcode, business …")) },
+                placeholder = { Text(l(lang, "Ziel eingeben …", "Enter destination …")) },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotBlank()) {
@@ -252,10 +257,15 @@ fun SearchScreen(
             }
             Button(
                 onClick = { vm.search(query, category) },
-                shape = RoundedCornerShape(28.dp),
-                modifier = Modifier.size(width = 76.dp, height = 52.dp),
+                shape = CircleShape,
+                modifier = Modifier.size(52.dp),
+                contentPadding = PaddingValues(0.dp),
             ) {
-                Text(l(lang, "Los", "Go"), fontWeight = FontWeight.Bold)
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowForward,
+                    contentDescription = l(lang, "Suchen", "Search"),
+                    modifier = Modifier.size(24.dp),
+                )
             }
         }
 
@@ -514,7 +524,7 @@ private fun SearchSquareTile(
             )
         }
         Spacer(Modifier.size(6.dp))
-        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }
 
