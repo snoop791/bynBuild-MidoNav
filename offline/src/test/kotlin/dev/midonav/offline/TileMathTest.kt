@@ -46,6 +46,6 @@ class TileMathTest {
     fun surroundingsEntryCoversPoint() {
         val entry = RegionCatalog.surroundings(51.18, 6.44)
         assertTrue(entry.contains(51.18, 6.44))
-        assertTrue(entry.contains(51.29, 6.61))
+        assertTrue(entry.contains(51.45, 6.85))
     }
 }

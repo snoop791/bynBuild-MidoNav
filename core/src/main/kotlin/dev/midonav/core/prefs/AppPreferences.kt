@@ -40,7 +40,6 @@ class AppPreferences(private val context: Context) {
         val LAST_UPDATE_CHECK = longPreferencesKey("last_update_check")
         val MAP_STYLE = stringPreferencesKey("map_style")
         val DISTANCE_UNIT = stringPreferencesKey("distance_unit") // metric|imperial
-        val WRONG_WAY_WARNING = booleanPreferencesKey("wrong_way_warning")
     }
 
     val uiLanguage: Flow<AppLanguage> = context.dataStore.data
@@ -66,7 +65,6 @@ class AppPreferences(private val context: Context) {
     val lastUpdateCheck: Flow<Long> = context.dataStore.data.map { it[Keys.LAST_UPDATE_CHECK] ?: 0L }
     val mapStyle: Flow<String> = context.dataStore.data.map { it[Keys.MAP_STYLE] ?: "default" }
     val distanceUnit: Flow<String> = context.dataStore.data.map { it[Keys.DISTANCE_UNIT] ?: "metric" }
-    val wrongWayWarning: Flow<Boolean> = context.dataStore.data.map { it[Keys.WRONG_WAY_WARNING] ?: false }
 
     suspend fun setUiLanguage(lang: AppLanguage) = context.dataStore.edit { it[Keys.UI_LANGUAGE] = lang.code }
     suspend fun setVoiceLanguage(lang: AppLanguage) = context.dataStore.edit { it[Keys.VOICE_LANGUAGE] = lang.code }
@@ -86,8 +84,4 @@ class AppPreferences(private val context: Context) {
     suspend fun setLastUpdateCheck(ts: Long) = context.dataStore.edit { it[Keys.LAST_UPDATE_CHECK] = ts }
     suspend fun setMapStyle(style: String) = context.dataStore.edit { it[Keys.MAP_STYLE] = style }
     suspend fun setDistanceUnit(unit: String) = context.dataStore.edit { it[Keys.DISTANCE_UNIT] = unit }
-    suspend fun setWrongWayWarning(v: Boolean) = context.dataStore.edit { it[Keys.WRONG_WAY_WARNING] = v }
-
-    /** Restores every preference to its factory default. */
-    suspend fun resetAll() = context.dataStore.edit { it.clear() }
 }

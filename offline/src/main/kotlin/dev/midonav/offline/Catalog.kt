@@ -55,7 +55,7 @@ object RegionCatalog {
 
     /** Default mirror for published region packs (maintainable in settings). */
     const val DEFAULT_PACK_BASE_URL =
-        "https://github.com/snoop791/bynBuild-MidoNav/releases/download"
+        "https://github.com/midonav/midonav-maps/releases/download"
 
     /**
      * Live OpenFreeMap TileJSON document. The app reads the current planet
@@ -74,11 +74,11 @@ object RegionCatalog {
             country = "GPS",
             continent = "—",
             level = "region",
-            minLat = lat - 0.12,
-            minLon = lon - 0.18,
-            maxLat = lat + 0.12,
-            maxLon = lon + 0.18,
-            sizeMiBEstimate = 35,
+            minLat = lat - 0.30,
+            minLon = lon - 0.45,
+            maxLat = lat + 0.30,
+            maxLon = lon + 0.45,
+            sizeMiBEstimate = 90,
             version = "live",
             dataDate = "live",
             sourcePbfUrl = TILEJSON_URL,
@@ -88,14 +88,6 @@ object RegionCatalog {
     private fun de(id: String, name: String, size: Int, minLat: Double, minLon: Double, maxLat: Double, maxLon: Double, pbf: String) =
         RegionCatalogEntry(
             id = id, name = name, country = "Deutschland", continent = "Europa", level = "region",
-            minLat = minLat, minLon = minLon, maxLat = maxLat, maxLon = maxLon,
-            sizeMiBEstimate = size, version = "2026.01", dataDate = "2026-01",
-            sourcePbfUrl = pbf, packFileName = "$id.zip",
-        )
-
-    private fun country(id: String, name: String, size: Int, minLat: Double, minLon: Double, maxLat: Double, maxLon: Double, pbf: String) =
-        RegionCatalogEntry(
-            id = id, name = name, country = name, continent = "Europa", level = "country",
             minLat = minLat, minLon = minLon, maxLat = maxLat, maxLon = maxLon,
             sizeMiBEstimate = size, version = "2026.01", dataDate = "2026-01",
             sourcePbfUrl = pbf, packFileName = "$id.zip",
@@ -164,46 +156,6 @@ object RegionCatalog {
             sourcePbfUrl = "https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf",
             packFileName = "united-kingdom.zip",
         ),
-        country("belgien", "Belgien", 224, 49.5, 2.5, 51.5, 6.4,
-            "https://download.geofabrik.de/europe/belgium-latest.osm.pbf"),
-        country("luxemburg", "Luxemburg", 15, 49.4, 5.7, 50.2, 6.6,
-            "https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf"),
-        country("daenemark", "Dänemark", 217, 54.8, 8.0, 57.7, 15.2,
-            "https://download.geofabrik.de/europe/denmark-latest.osm.pbf"),
-        country("irland", "Irland", 90, 51.4, -10.6, 55.4, -6.0,
-            "https://download.geofabrik.de/europe/ireland-267682.osm.pbf"),
-        country("italien", "Italien", 900, 35.4, 6.6, 47.1, 18.6,
-            "https://download.geofabrik.de/europe/italy-latest.osm.pbf"),
-        country("spanien", "Spanien", 950, 35.9, -9.6, 43.9, 3.4,
-            "https://download.geofabrik.de/europe/spain-latest.osm.pbf"),
-        country("portugal", "Portugal", 120, 36.9, -9.6, 42.2, 8.9,
-            "https://download.geofabrik.de/europe/portugal-latest.osm.pbf"),
-        country("tschechien", "Tschechien", 180, 48.5, 12.0, 51.1, 19.0,
-            "https://download.geofabrik.de/europe/czech-republic-latest.osm.pbf"),
-        country("slowakei", "Slowakei", 90, 47.7, 16.8, 49.6, 22.6,
-            "https://download.geofabrik.de/europe/slovakia-latest.osm.pbf"),
-        country("slowenien", "Slowenien", 45, 45.4, 13.4, 46.9, 16.6,
-            "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf"),
-        country("ungarn", "Ungarn", 140, 45.7, 16.1, 48.6, 22.9,
-            "https://download.geofabrik.de/europe/hungary-latest.osm.pbf"),
-        country("kroatien", "Kroatien", 90, 42.3, 13.5, 46.6, 19.5,
-            "https://download.geofabrik.de/europe/croatia-latest.osm.pbf"),
-        country("rumaenien", "Rumänien", 300, 43.6, 20.2, 48.3, 29.7,
-            "https://download.geofabrik.de/europe/romania-latest.osm.pbf"),
-        country("bulgarien", "Bulgarien", 130, 41.2, 22.3, 44.2, 28.6,
-            "https://download.geofabrik.de/europe/bulgaria-latest.osm.pbf"),
-        country("serbien", "Serbien", 130, 41.8, 18.8, 46.2, 23.1,
-            "https://download.geofabrik.de/europe/serbia-latest.osm.pbf"),
-        country("griechenland", "Griechenland", 160, 34.8, 19.3, 41.7, 29.7,
-            "https://download.geofabrik.de/europe/greece-latest.osm.pbf"),
-        country("schweden", "Schweden", 700, 55.0, 11.0, 69.1, 24.2,
-            "https://download.geofabrik.de/europe/sweden-latest.osm.pbf"),
-        country("norwegen", "Norwegen", 450, 57.9, 4.5, 71.2, 31.2,
-            "https://download.geofabrik.de/europe/norway-latest.osm.pbf"),
-        country("finnland", "Finnland", 350, 59.5, 20.0, 70.1, 32.0,
-            "https://download.geofabrik.de/europe/finland-latest.osm.pbf"),
-        country("ukraine", "Ukraine", 800, 44.3, 22.0, 52.4, 40.2,
-            "https://download.geofabrik.de/europe/ukraine-latest.osm.pbf"),
     )
 
     fun byId(id: String): RegionCatalogEntry? = entries.firstOrNull { it.id == id }

@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { /* granted (or not): re-request GPS updates so fixes start flowing */ viewModel.restartLocation() }
+    ) { /* result only affects whether fixes arrive; UI degrades gracefully */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,13 +77,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             AppRoot(viewModel)
         }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        // Returning from the permission dialog or system location settings:
-        // re-register GPS so fixes arrive without an app restart.
-        viewModel.restartLocation()
     }
 
     private fun requestRuntimePermissions() {
@@ -103,42 +96,42 @@ class MainActivity : ComponentActivity() {
 
 /** Modern MidoNav palette: petrol green primary, amber accent, deep navy night. */
 private val LightScheme = lightColorScheme(
-    primary = Color(0xFF0B84E0),
+    primary = Color(0xFF0E7C66),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFD6EEFF),
-    onPrimaryContainer = Color(0xFF063A5E),
+    primaryContainer = Color(0xFFBFEFE1),
+    onPrimaryContainer = Color(0xFF06402F),
     secondary = Color(0xFFF2A93B),
     onSecondary = Color(0xFF3A2703),
     secondaryContainer = Color(0xFFFFE3B3),
     onSecondaryContainer = Color(0xFF5A3D05),
     tertiary = Color(0xFF4059A8),
-    background = Color(0xFFF2F5F9),
+    background = Color(0xFFF5F7FA),
     onBackground = Color(0xFF0D1B2E),
     surface = Color.White,
     onSurface = Color(0xFF0D1B2E),
-    surfaceVariant = Color(0xFFE3EAF3),
+    surfaceVariant = Color(0xFFE8EDF3),
     onSurfaceVariant = Color(0xFF4A5A70),
     outline = Color(0xFFC3CEDD),
     error = Color(0xFFD64545),
 )
 
 private val DarkScheme = darkColorScheme(
-    primary = Color(0xFF3FA9F5),
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF15476B),
-    onPrimaryContainer = Color(0xFFD6EEFF),
+    primary = Color(0xFF4FD1A5),
+    onPrimary = Color(0xFF06231B),
+    primaryContainer = Color(0xFF0E4A38),
+    onPrimaryContainer = Color(0xFFBFEFE1),
     secondary = Color(0xFFF2A93B),
     onSecondary = Color(0xFF3A2703),
     secondaryContainer = Color(0xFF6B4A0E),
     onSecondaryContainer = Color(0xFFFFE3B3),
     tertiary = Color(0xFF9DB4FF),
-    background = Color(0xFF0A0F1A),
-    onBackground = Color(0xFFF2F5FA),
-    surface = Color(0xFF161E2E),
-    onSurface = Color(0xFFF2F5FA),
-    surfaceVariant = Color(0xFF232D42),
-    onSurfaceVariant = Color(0xFF9AA7BD),
-    outline = Color(0xFF33415C),
+    background = Color(0xFF0A1420),
+    onBackground = Color(0xFFEAF2FA),
+    surface = Color(0xFF12202F),
+    onSurface = Color(0xFFEAF2FA),
+    surfaceVariant = Color(0xFF1C2C42),
+    onSurfaceVariant = Color(0xFFA9BACD),
+    outline = Color(0xFF33465E),
     error = Color(0xFFFF8A80),
 )
 
@@ -269,40 +262,24 @@ private fun AppRoot(vm: AppViewModel) {
                                 },
                                 onOpenRoute = { tab = 2 },
                                 onOpenOffline = { tab = 3 },
-                                onOpenMenu = { tab = 4 },
                             )
                             1 -> SearchScreen(
                                 vm,
                                 initialCategory = searchCategory,
                                 nonce = searchNonce,
                                 onOpenRoute = { tab = 2 },
-                                onBack = { tab = 0 },
-                                onOpenFavorites = { tab = 4; morePage = "favorites" },
                             )
                             2 -> RouteScreen(vm, onNavigate = { tab = 0 })
                             3 -> OfflineScreen(vm)
                             else -> when (currentPage) {
-                                null -> SygicMenuScreen(vm, onOpen = { morePage = it }, onClose = { tab = 0 })
+                                null -> MoreScreen(uiLanguage, onOpen = { morePage = it })
                                 "favorites" -> FavoritesScreen(vm)
                                 "saved" -> SavedRoutesScreen(vm)
                                 "updates" -> UpdatesScreen(vm)
                                 "stats" -> StatsScreen(vm)
-                                "settings" -> SygicSettingsScreen(vm, onBack = { morePage = null }, onOpen = { morePage = it })
+                                "settings" -> SettingsScreen(vm)
                                 "report" -> ReportScreen(vm)
-                                "offline" -> OfflineScreen(vm, onBack = { morePage = null })
-                                "vehicles" -> VehicleProfilesScreen(vm, onBack = { morePage = null })
-                                "news" -> NewsScreen(vm, onBack = { morePage = null })
-                                "help" -> HelpScreen(vm, onBack = { morePage = null }, onOpen = { morePage = it })
-                                "store" -> StoreScreen(vm, onBack = { morePage = null })
-                                "nearby" -> NearbyHelpScreen(vm, onBack = { morePage = null }, onOpenRoute = { tab = 2; morePage = null })
-                                "fuel" -> FuelLogScreen(vm, onBack = { morePage = null })
-                                "smartcam" -> SmartCamScreen(vm, onBack = { morePage = null })
-                                "hud" -> HudScreen(vm, onBack = { morePage = null })
-                                "cockpit" -> CockpitScreen(vm, onBack = { morePage = null })
-                                "photonav" -> PhotoNavScreen(vm, onBack = { morePage = null }, onOpenRoute = { tab = 2; morePage = null })
-                                "traffic" -> TrafficInfoScreen(vm, onBack = { morePage = null }, onOpen = { morePage = it })
-                                "speedcams" -> SpeedcamInfoScreen(vm, onBack = { morePage = null }, onOpen = { morePage = it })
-                                else -> SygicMenuScreen(vm, onOpen = { morePage = it }, onClose = { tab = 0 })
+                                else -> MoreScreen(uiLanguage, onOpen = { morePage = it })
                             }
                         }
                     }

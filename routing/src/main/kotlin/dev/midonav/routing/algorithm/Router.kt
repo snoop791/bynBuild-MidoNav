@@ -71,7 +71,7 @@ object Router {
         var expansions = 0
         while (open.isNotEmpty()) {
             if (++expansions > maxExpansions) return null
-            val current = open.poll() ?: break
+            val current = open.poll()
 
             if (current.state.node == goalNode) {
                 return reconstruct(graph, current, profile)

@@ -76,7 +76,6 @@ object PhotonFactory {
 class SearchService(
     private val offlineIndex: () -> OfflinePlaceIndex?,
     private val photonApi: PhotonApi?,
-    private val nominatimApi: NominatimApi? = null,
 ) {
     suspend fun search(
         query: String,
@@ -92,7 +91,7 @@ class SearchService(
         val api = photonApi
         if (!onlineEnabled || api == null || query.isBlank()) return offline
 
-        var online = runCatching {
+        val online = runCatching {
             api.search(query, near?.latitude, near?.longitude, 20, lang)
                 .features.mapNotNull { it.toPlace() }
                 .filter { category == null || it.category == category || category == PlaceCategory.PLACE }
@@ -100,13 +99,6 @@ class SearchService(
                     SearchHit(place, 10, near?.let { place.position.distanceTo(it) }, "online")
                 }
         }.getOrDefault(emptyList())
-
-        // Photon is unreachable from some networks and misses plain address
-        // queries; never return "no results" while online for that reason.
-        if (online.isEmpty() && nominatimApi != null) {
-            online = runCatching { searchNominatim(query, near, lang, category) }
-                .getOrDefault(emptyList())
-        }
 
         val merged = offline.toMutableList()
         for (hit in online) {
@@ -122,30 +114,6 @@ class SearchService(
                     .thenBy { it.distanceMeters ?: Double.POSITIVE_INFINITY },
             )
             .take(limit)
-    }
-
-    private suspend fun searchNominatim(
-        query: String,
-        near: LatLng?,
-        lang: String?,
-        category: String?,
-    ): List<SearchHit> {
-        val api = nominatimApi ?: return emptyList()
-        fun mapHits(places: List<NominatimPlace>): List<SearchHit> =
-            places.mapNotNull { it.toPlace() }
-                .filter { category == null || it.category == category || category == PlaceCategory.PLACE }
-                .map { place ->
-                    SearchHit(place, 10, near?.let { place.position.distanceTo(it) }, "online")
-                }
-        if (near != null) {
-            // Prefer results near the user ("Hauptstr 48" exists everywhere);
-            // fall back to unbounded search when the box has nothing.
-            val viewbox = "${near.longitude - 0.7},${near.latitude - 0.5}," +
-                "${near.longitude + 0.7},${near.latitude + 0.5}"
-            val local = mapHits(api.search(query, lang = lang, viewbox = viewbox, bounded = 1))
-            if (local.isNotEmpty()) return local
-        }
-        return mapHits(api.search(query, lang = lang))
     }
 
     private fun PhotonFeature.toPlace(): Place? {

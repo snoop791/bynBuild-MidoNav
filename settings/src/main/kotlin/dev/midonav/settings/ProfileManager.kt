@@ -34,12 +34,6 @@ data class NavigationProfile(
     val mapStyle: String = "default",
     val nightMode: String = "auto",
     val downloadOnMobile: Boolean = false,
-    /** Vehicle details shown/edited in the vehicle-profile screens. */
-    val fuelType: String = "Benzin",
-    val rangeKm: Int = 0,
-    val emissionClass: String = "",
-    val firstRegistration: Int = 0,
-    val maxSpeedKmh: Int = 0,
 )
 
 class ProfileManager(private val context: Context) {
