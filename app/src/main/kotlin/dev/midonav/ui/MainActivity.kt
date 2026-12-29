@@ -10,10 +10,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.padding
@@ -181,6 +184,8 @@ private fun AppRoot(vm: AppViewModel) {
     var searchNonce by remember { mutableIntStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
     val message by vm.message.collectAsState()
+    val navState by vm.navState.collectAsState()
+    val isImmersiveNav = tab == 0 && navState != null
 
     LaunchedEffect(message) {
         val msg = message ?: return@LaunchedEffect
@@ -208,10 +213,15 @@ private fun AppRoot(vm: AppViewModel) {
                     }
                 },
                 bottomBar = {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 4.dp,
+                    AnimatedVisibility(
+                        visible = !isImmersiveNav,
+                        enter = slideInVertically { it } + fadeIn(),
+                        exit = slideOutVertically { it } + fadeOut(),
                     ) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 4.dp,
+                        ) {
                         val tabs = listOf(
                             Triple(0, Icons.Outlined.Map, tabLabel(uiLanguage, "map")),
                             Triple(1, Icons.Outlined.Search, tabLabel(uiLanguage, "search")),
@@ -248,9 +258,12 @@ private fun AppRoot(vm: AppViewModel) {
                             )
                         }
                     }
+                    }
                 },
             ) { padding ->
-                androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
+                androidx.compose.foundation.layout.Box(
+                    if (isImmersiveNav) Modifier else Modifier.padding(padding),
+                ) {
                     AnimatedContent(
                         targetState = tab to morePage,
                         transitionSpec = {

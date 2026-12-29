@@ -1,8 +1,17 @@
 package dev.midonav.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -12,8 +21,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,13 +42,12 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EvStation
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.Work
 import androidx.compose.material.icons.filled.Hotel
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.LocalParking
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.PlayArrow
@@ -49,11 +59,14 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Train
 import androidx.compose.material.icons.filled.TurnLeft
 import androidx.compose.material.icons.filled.TurnRight
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -69,26 +82,32 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import dev.midonav.core.locale.AppLanguage
 import dev.midonav.maps.MapStyles
 import dev.midonav.navigation.LocationFix
+import dev.midonav.navigation.NavState
+import dev.midonav.navigation.NavigationController
 import dev.midonav.routing.RouteResult
 import dev.midonav.routing.instructions.InstructionLocalizer
 import dev.midonav.routing.instructions.TurnModifier
 import dev.midonav.search.PlaceCategory
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.datetime.toLocalDateTime
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
@@ -99,6 +118,7 @@ import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
@@ -113,13 +133,27 @@ private const val ROUTE_LAYER = "midonav-route-line"
 private const val START_SOURCE = "midonav-start"
 private const val END_SOURCE = "midonav-end"
 private const val LOCATION_SOURCE = "midonav-location"
+private const val TARGET_SOURCE = "midonav-target"
+
+private val NavGlassDark = Color(0xE80D1726)
+private val NavGlassBorder = Color(0x26FFFFFF)
+private val NavAccentBlue = Color(0xFF2EA4FF)
+private val NavAccentCyan = Color(0xFF39D2E8)
+private val NavStopRed = Color(0xFFE04848)
 
 /**
- * Full-screen modern map (Google/Organic-Maps style): floating search bar
- * with category chips on top, pill map controls on the right, a prominent
- * route/navigation card at the bottom, and the live maneuver HUD while
- * navigating. Uses a downloaded offline region when available, otherwise
- * the keyless online OpenFreeMap style.
+ * Full-screen professional map screen:
+ *
+ * - **Idle mode**: Clean, uncluttered layout with one floating search bar,
+ *   a single horizontal quick-chip row (Home/Work, favorites, categories),
+ *   one unified control pill on the right, and a minimal bottom route bar.
+ *
+ * - **Immersive navigation mode** (`navState != null`): Everything disappears
+ *   except the map, the route, and a sleek bottom progress line showing
+ *   driven/remaining kilometers and percentage of the total trip.
+ *   Tapping anywhere on the map toggles ONLY the essential bars (top maneuver
+ *   banner, minimal recenter/3D/voice pill, speed bubble, and End button),
+ *   which auto-hide after 6 seconds.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -138,7 +172,9 @@ fun MapScreen(
     val uiLanguage by vm.preferences.uiLanguage.collectAsState(initial = AppLanguage.EN)
     val nightMode by vm.preferences.nightMode.collectAsState(initial = "auto")
     val voiceLanguage by vm.preferences.voiceLanguage.collectAsState(initial = AppLanguage.EN)
+    val voiceEnabled by vm.preferences.voiceEnabled.collectAsState(initial = true)
     val dark = nightMode == "night" || (nightMode == "auto" && isSystemInDarkTheme())
+    val isNavigating = navState != null
 
     var follow by remember { mutableStateOf(true) }
     var followCentered by remember { mutableStateOf(false) }
@@ -150,6 +186,33 @@ fun MapScreen(
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
     var styleRef by remember { mutableStateOf<Style?>(null) }
     var cameraInitialized by remember { mutableStateOf(false) }
+
+    // Zen navigation controls: hidden immediately on start, shown on tap, auto-hide after 6s
+    var navBarsVisible by remember { mutableStateOf(false) }
+    var navBarsInteractionTick by remember { mutableIntStateOf(0) }
+
+    // Keep latest navigation state readable inside MapLibre callbacks
+    val latestIsNavigating = remember { mutableStateOf(isNavigating) }
+    latestIsNavigating.value = isNavigating
+
+    // Reset overlay visibility when navigation starts or stops
+    LaunchedEffect(isNavigating) {
+        navBarsVisible = false
+        if (isNavigating) {
+            follow = true
+            threeD = true
+            followCentered = false
+            recenterTick++
+        }
+    }
+
+    // Auto-hide essential navigation bars after 6 seconds of inactivity
+    LaunchedEffect(isNavigating, navBarsVisible, navBarsInteractionTick) {
+        if (isNavigating && navBarsVisible) {
+            delay(6000)
+            navBarsVisible = false
+        }
+    }
 
     val mapView = remember {
         MapLibre.getInstance(context)
@@ -178,13 +241,12 @@ fun MapScreen(
     LaunchedEffect(dark, installed) {
         mapView.getMapAsync { map ->
             mapRef = map
-            // The map must stay freely pannable/zoomable: gestures always on,
-            // and a user gesture stops the GPS-follow camera from fighting back.
             map.uiSettings.apply {
                 isScrollGesturesEnabled = true
                 isZoomGesturesEnabled = true
                 isRotateGesturesEnabled = true
                 isTiltGesturesEnabled = true
+                isCompassEnabled = false
             }
             if (!listenersAttached) {
                 listenersAttached = true
@@ -194,11 +256,25 @@ fun MapScreen(
                         followCentered = false
                     }
                 }
-                // Long-press anywhere: use that point as the route destination.
+                // Tap map during active navigation: toggle ONLY the essential bars
+                map.addOnMapClickListener {
+                    if (latestIsNavigating.value) {
+                        navBarsVisible = !navBarsVisible
+                        if (navBarsVisible) navBarsInteractionTick++
+                        true
+                    } else {
+                        false
+                    }
+                }
+                // Long-press anywhere: set as route destination (when not navigating)
                 map.addOnMapLongClickListener { latLng ->
-                    val point = dev.midonav.core.model.LatLng(latLng.latitude, latLng.longitude)
-                    vm.setRouteDestination(point, formatCoords(point))
-                    true
+                    if (!latestIsNavigating.value) {
+                        val point = dev.midonav.core.model.LatLng(latLng.latitude, latLng.longitude)
+                        vm.setRouteDestination(point, formatCoords(point))
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
             val meta = vm.regionManager.installedMetas().minByOrNull { it.area }
@@ -234,6 +310,18 @@ fun MapScreen(
         }
     }
 
+    // Hide default MapLibre chrome cleanly during immersive navigation so nothing clutters the map
+    LaunchedEffect(mapRef, isNavigating) {
+        mapRef?.uiSettings?.apply {
+            isLogoEnabled = !isNavigating
+            isAttributionEnabled = !isNavigating
+            if (!isNavigating) {
+                setLogoMargins(28, 0, 0, 260)
+                setAttributionMargins(220, 0, 0, 260)
+            }
+        }
+    }
+
     LaunchedEffect(activeRoute) {
         styleRef?.let { applyRouteToStyle(it, activeRoute) }
     }
@@ -246,17 +334,14 @@ fun MapScreen(
         styleRef?.let { applyTargetToStyle(it, routeDestination?.first) }
     }
 
-    LaunchedEffect(location, follow, threeD, recenterTick, navState != null) {
+    LaunchedEffect(location, follow, threeD, recenterTick, isNavigating) {
         val fix = location ?: return@LaunchedEffect
         if (!follow) return@LaunchedEffect
         val map = mapRef ?: return@LaunchedEffect
-        if (navState != null) {
-            // Tight follow only during active navigation (bearing + tilt).
-            val zoom = map.cameraPosition.zoom.takeIf { it > 0 } ?: 16.0
+        if (isNavigating) {
+            val zoom = map.cameraPosition.zoom.takeIf { it >= 12.0 } ?: 16.5
             map.animateCamera(CameraUpdateFactory.newCameraPosition(cameraPositionFor(fix, threeD, zoom)), 500)
         } else if (!followCentered) {
-            // Center once when following is (re)enabled; afterwards the camera
-            // belongs to the user (pan/zoom are never overridden by GPS fixes).
             followCentered = true
             val zoom = map.cameraPosition.zoom.takeIf { it >= 10.0 } ?: 15.0
             map.animateCamera(
@@ -276,426 +361,408 @@ fun MapScreen(
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { mapView }, modifier = Modifier.fillMaxSize())
 
-        // ----- top: search pill + category chips -----
-        Column(
-            Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        // =====================================================================
+        // 1. IDLE / EXPLORE MODE (clean, uncluttered, spacious)
+        // =====================================================================
+        AnimatedVisibility(
+            visible = !isNavigating,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-            Card(
-                onClick = { onOpenSearch(null) },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(28.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            Box(Modifier.fillMaxSize()) {
+                // ----- Top: single floating search pill + one unified chip row -----
+                Column(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Filled.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        l(uiLanguage, "Suchen oder Ziel eingeben …", "Search or enter a destination …"),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Box(
-                        Modifier.size(34.dp).clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("M", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 6.dp,
-                modifier = Modifier.clickable { onOpenMenu() },
-            ) {
-                Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Filled.Menu, contentDescription = null, modifier = Modifier.size(30.dp))
-                }
-            }
-            }
-
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                categoryChips(uiLanguage).forEach { (category, icon, label) ->
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        shadowElevation = 4.dp,
-                        modifier = Modifier.clickable {
-                            vm.searchNearbyCategory(category)
-                            onOpenSearch(category)
-                        },
-                    ) {
-                        Row(
-                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(icon, contentDescription = null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(label, style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-                }
-            }
-
-            val favBarEnabled = remember {
-                context.getSharedPreferences("midonav_ui", android.content.Context.MODE_PRIVATE)
-                    .getBoolean("fav_bar", true)
-            }
-            val favorites by vm.favorites.collectAsState()
-            if (favBarEnabled && favorites.isNotEmpty()) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    favorites.take(6).forEach { fav ->
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            shadowElevation = 4.dp,
-                            modifier = Modifier.clickable {
-                                vm.setRouteDestination(
-                                    dev.midonav.core.model.LatLng(fav.lat, fav.lon), fav.name,
-                                )
-                                onOpenRoute()
-                            },
+                        Card(
+                            onClick = { onOpenSearch(null) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(28.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
                         ) {
                             Row(
-                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    Icons.Filled.Favorite, contentDescription = null,
-                                    Modifier.size(16.dp), tint = Color(0xFFE5487E),
+                                    Icons.Filled.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(21.dp),
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text(fav.name, style = MaterialTheme.typography.labelLarge)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    l(uiLanguage, "Ziel suchen …", "Search destination …"),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.linearGradient(listOf(NavAccentBlue, Color(0xFF1368C4))),
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        "M",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            shadowElevation = 8.dp,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clickable { onOpenMenu() },
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Filled.Menu,
+                                    contentDescription = l(uiLanguage, "Menü", "Menu"),
+                                    modifier = Modifier.size(24.dp),
+                                )
                             }
                         }
                     }
-                }
-            }
 
-            if (installed.isNotEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.clickable { onOpenOffline() },
-                ) {
+                    // Single compact scrollable quick-action row (Home/Work + Favorites + Categories)
+                    val homePlace by vm.homePlace.collectAsState()
+                    val workPlace by vm.workPlace.collectAsState()
+                    val favorites by vm.favorites.collectAsState()
+                    val favBarEnabled = remember {
+                        context.getSharedPreferences("midonav_ui", android.content.Context.MODE_PRIVATE)
+                            .getBoolean("fav_bar", true)
+                    }
+
                     Row(
-                        Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            Icons.Filled.CheckCircle, contentDescription = null,
-                            Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        QuickChip(
+                            icon = Icons.Filled.Home,
+                            label = homePlace?.second?.takeIf { it.isNotBlank() }?.substringBefore("—")?.trim()
+                                ?: l(uiLanguage, "Zuhause", "Home"),
+                            tint = MaterialTheme.colorScheme.primary,
+                            onClick = {
+                                val home = homePlace
+                                if (home != null) {
+                                    vm.setRouteDestination(home.first, home.second.ifBlank { "Zuhause" })
+                                    onOpenRoute()
+                                } else {
+                                    vm.setPendingHomeWork("home")
+                                    onOpenSearch(null)
+                                }
+                            },
+                            onLongClick = { vm.clearHomeWork("home") },
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            l(uiLanguage, "Offline-Karte aktiv: ${installed.first().name}", "Offline map active: ${installed.first().name}"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        QuickChip(
+                            icon = Icons.Filled.Work,
+                            label = workPlace?.second?.takeIf { it.isNotBlank() }?.substringBefore("—")?.trim()
+                                ?: l(uiLanguage, "Arbeit", "Work"),
+                            tint = MaterialTheme.colorScheme.secondary,
+                            onClick = {
+                                val work = workPlace
+                                if (work != null) {
+                                    vm.setRouteDestination(work.first, work.second.ifBlank { "Arbeit" })
+                                    onOpenRoute()
+                                } else {
+                                    vm.setPendingHomeWork("work")
+                                    onOpenSearch(null)
+                                }
+                            },
+                            onLongClick = { vm.clearHomeWork("work") },
                         )
-                    }
-                }
-            }
-        }
-
-        // ----- left: layers + compass -----
-        Column(
-            Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 12.dp, bottom = 190.dp)
-                .shadow(4.dp, RoundedCornerShape(24.dp)),
-        ) {
-            Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
-                Column {
-                    IconButton(onClick = {
-                        scope.launch { vm.preferences.setNightMode(if (dark) "day" else "night") }
-                    }) {
-                        Icon(Icons.Filled.Layers, contentDescription = l(uiLanguage, "Kartenstil Tag/Nacht", "Map style day/night"))
-                    }
-                    IconButton(onClick = {
-                        follow = true
-                        followCentered = false
-                        recenterTick++
-                    }) {
-                        Icon(Icons.Filled.Navigation, contentDescription = l(uiLanguage, "Position bestimmen", "Center on my position"))
-                    }
-                }
-            }
-        }
-
-        // ----- right: map controls -----
-        Column(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalAlignment = Alignment.End,
-        ) {
-            val controlModifier = Modifier.shadow(4.dp, RoundedCornerShape(24.dp))
-            Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface, modifier = controlModifier) {
-                Column {
-                    IconButton(onClick = {
-                        // GPS button: (re)center on the current position.
-                        follow = true
-                        followCentered = false
-                        recenterTick++
-                    }) {
-                        Icon(
-                            Icons.Filled.MyLocation, contentDescription = l(uiLanguage, "GPS folgen", "Follow GPS"),
-                            tint = if (follow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton(onClick = {
-                        threeD = !threeD
-                        if (follow) {
-                            followCentered = false
-                            recenterTick++
-                        }
-                    }) {
-                        Icon(
-                            Icons.Filled.Navigation, contentDescription = "3D",
-                            tint = if (threeD) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-            Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface, modifier = controlModifier) {
-                Column {
-                    IconButton(onClick = { mapRef?.animateCamera(CameraUpdateFactory.zoomIn()) }) {
-                        Icon(Icons.Filled.Add, contentDescription = l(uiLanguage, "Vergrößern", "Zoom in"))
-                    }
-                    IconButton(onClick = { mapRef?.animateCamera(CameraUpdateFactory.zoomOut()) }) {
-                        Icon(Icons.Filled.Remove, contentDescription = l(uiLanguage, "Verkleinern", "Zoom out"))
-                    }
-                }
-            }
-        }
-
-        // ----- bottom: attribution + route/navigation card -----
-        Column(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                MapStyles.ATTRIBUTION,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            )
-
-            val homePlace by vm.homePlace.collectAsState()
-            val workPlace by vm.workPlace.collectAsState()
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                HomeWorkPill(
-                    icon = Icons.Filled.Home,
-                    label = homePlace?.second?.takeIf { it.isNotBlank() }
-                        ?: l(uiLanguage, "Nach Hause", "Home"),
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        val home = homePlace
-                        if (home != null) {
-                            vm.setRouteDestination(home.first, home.second.ifBlank { "Zuhause" })
-                            onOpenRoute()
-                        } else {
-                            vm.setPendingHomeWork("home")
-                            onOpenSearch(null)
-                        }
-                    },
-                    onLongClick = { vm.clearHomeWork("home") },
-                )
-                HomeWorkPill(
-                    icon = Icons.Filled.Work,
-                    label = workPlace?.second?.takeIf { it.isNotBlank() }
-                        ?: l(uiLanguage, "Zur Arbeit", "Work"),
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        val work = workPlace
-                        if (work != null) {
-                            vm.setRouteDestination(work.first, work.second.ifBlank { "Arbeit" })
-                            onOpenRoute()
-                        } else {
-                            vm.setPendingHomeWork("work")
-                            onOpenSearch(null)
-                        }
-                    },
-                    onLongClick = { vm.clearHomeWork("work") },
-                )
-            }
-            Spacer(Modifier.size(2.dp))
-
-            val instruction = navState?.nextInstruction
-            if (instruction != null) {
-                // Live navigation maneuver card (dark, like modern nav apps)
-                Surface(shape = RoundedCornerShape(28.dp), color = Color(0xFF101E33), shadowElevation = 8.dp) {
-                    Column(Modifier.padding(18.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier.size(54.dp).clip(CircleShape).background(Color(0xFF1E3A5F)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    maneuverIcon(instruction.modifier),
-                                    contentDescription = null,
-                                    Modifier.size(30.dp),
-                                    tint = Color.White,
-                                )
-                            }
-                            Spacer(Modifier.width(14.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    InstructionLocalizer.localize(
-                                        instruction, voiceLanguage, navState?.nextInstructionDistanceMeters,
-                                    ),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = Color.White,
-                                )
-                                val eta = activeRoute?.let { formatEta(it) }
-                                Text(
-                                    buildString {
-                                        append("${formatKm(navState?.remainingMeters ?: 0.0)} km")
-                                        eta?.let { append(" · ${l(uiLanguage, "Ankunft", "Arrive")} $it") }
-                                        navState?.speedLimitKmh?.let { append(" · Limit $it km/h") }
+                        if (favBarEnabled && favorites.isNotEmpty()) {
+                            favorites.take(3).forEach { fav ->
+                                QuickChip(
+                                    icon = Icons.Filled.Favorite,
+                                    label = fav.name,
+                                    tint = Color(0xFFE5487E),
+                                    onClick = {
+                                        vm.setRouteDestination(
+                                            dev.midonav.core.model.LatLng(fav.lat, fav.lon),
+                                            fav.name,
+                                        )
+                                        onOpenRoute()
                                     },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = Color(0xFFB9CBE4),
                                 )
                             }
                         }
-                        Spacer(Modifier.size(14.dp))
-                        Button(
-                            onClick = { vm.stopNavigation() },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD64545)),
-                        ) {
-                            Icon(Icons.Filled.Stop, contentDescription = null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(l(uiLanguage, "Navigation beenden", "End navigation"), fontWeight = FontWeight.SemiBold)
+                        categoryChips(uiLanguage).forEach { (category, icon, label) ->
+                            QuickChip(
+                                icon = icon,
+                                label = label,
+                                tint = MaterialTheme.colorScheme.primary,
+                                onClick = {
+                                    vm.searchNearbyCategory(category)
+                                    onOpenSearch(category)
+                                },
+                            )
                         }
                     }
-                }
-            } else if (activeRoute != null) {
-                val route = activeRoute!!
-                Card(
-                    shape = RoundedCornerShape(28.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
-                ) {
-                    Column(Modifier.padding(18.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier.size(48.dp).clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center,
+
+                    if (installed.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                            modifier = Modifier.clickable { onOpenOffline() },
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    Icons.Filled.Navigation, contentDescription = null,
+                                    Icons.Filled.CheckCircle,
+                                    contentDescription = null,
+                                    Modifier.size(14.dp),
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
+                                Spacer(Modifier.width(5.dp))
                                 Text(
-                                    "${formatDuration(route.durationSeconds)} · ${formatKm(route.distanceMeters)} km",
-                                    style = MaterialTheme.typography.titleLarge,
+                                    installed.first().name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                Text(
-                                    l(uiLanguage, "Ankunft", "ETA") + " ${formatEta(route)}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(onClick = { vm.clearActiveRoute() }) {
-                                Icon(Icons.Filled.Close, contentDescription = l(uiLanguage, "Route schließen", "Close route"))
                             }
                         }
-                        Spacer(Modifier.size(14.dp))
-                        Button(
-                            onClick = { vm.startNavigation(route, "car") },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
+                    }
+                }
+
+                // ----- Right: ONE unified control pill (left side stays completely open) -----
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 12.dp),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(
+                            onClick = {
+                                follow = true
+                                followCentered = false
+                                recenterTick++
+                            },
+                            modifier = Modifier.size(44.dp),
                         ) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                l(uiLanguage, "Navigation starten", "Start navigation"),
-                                style = MaterialTheme.typography.titleSmall,
+                            Icon(
+                                Icons.Filled.MyLocation,
+                                contentDescription = l(uiLanguage, "GPS folgen", "Follow GPS"),
+                                tint = if (follow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                threeD = !threeD
+                                if (follow) {
+                                    followCentered = false
+                                    recenterTick++
+                                }
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Navigation,
+                                contentDescription = "3D",
+                                tint = if (threeD) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                scope.launch { vm.preferences.setNightMode(if (dark) "day" else "night") }
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Layers,
+                                contentDescription = l(uiLanguage, "Tag/Nacht", "Day/night"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        HorizontalDivider(
+                            Modifier.width(24.dp),
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                        )
+                        IconButton(
+                            onClick = { mapRef?.animateCamera(CameraUpdateFactory.zoomIn()) },
+                            modifier = Modifier.size(42.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Add,
+                                contentDescription = l(uiLanguage, "Vergrößern", "Zoom in"),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { mapRef?.animateCamera(CameraUpdateFactory.zoomOut()) },
+                            modifier = Modifier.size(42.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Remove,
+                                contentDescription = l(uiLanguage, "Verkleinern", "Zoom out"),
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
                 }
-            } else {
-                // Invite cards: plan a route or download the home region.
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Card(
-                        onClick = onOpenRoute,
-                        shape = RoundedCornerShape(24.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Navigation, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    l(uiLanguage, "Route planen", "Plan a route"),
-                                    style = MaterialTheme.typography.titleSmall,
-                                )
-                                Text(
-                                    l(uiLanguage, "Ziel eingeben", "Enter destination"),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+
+                // ----- Bottom: minimal route preview card OR sleek compact CTA -----
+                Column(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (activeRoute != null) {
+                        val route = activeRoute!!
+                        Card(
+                            shape = RoundedCornerShape(26.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f)),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 10.dp),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                        ) {
+                            Column(Modifier.padding(16.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        Modifier
+                                            .size(44.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Navigation,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            "${formatDuration(route.durationSeconds)} · ${formatKm(route.distanceMeters)} km",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            "${l(uiLanguage, "Ankunft", "ETA")} ${formatEta(route)}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(onClick = { vm.clearActiveRoute() }) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = l(uiLanguage, "Route schließen", "Close route"),
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(12.dp))
+                                Button(
+                                    onClick = { vm.startNavigation(route, "car") },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp),
+                                    shape = RoundedCornerShape(18.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = NavAccentBlue),
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        l(uiLanguage, "Navigation starten", "Start navigation"),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                    )
+                                }
                             }
                         }
-                    }
-                    if (installed.isEmpty()) {
-                        Card(
-                            onClick = onOpenOffline,
-                            shape = RoundedCornerShape(24.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
-                            modifier = Modifier.weight(1f),
+                    } else {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.Download, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                                Spacer(Modifier.width(10.dp))
-                                Column {
-                                    Text(
-                                        l(uiLanguage, "Offline-Karte", "Offline map"),
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                    Text(
-                                        l(uiLanguage, "Region laden", "Download region"),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                            Button(
+                                onClick = onOpenRoute,
+                                shape = RoundedCornerShape(22.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = NavAccentBlue),
+                                elevation = ButtonDefaults.buttonElevation(defaultElevation = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp),
+                            ) {
+                                Icon(Icons.Filled.Navigation, contentDescription = null, modifier = Modifier.size(19.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    l(uiLanguage, "Route planen", "Plan route"),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            }
+                            if (installed.isEmpty()) {
+                                Surface(
+                                    onClick = onOpenOffline,
+                                    shape = RoundedCornerShape(22.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                                    shadowElevation = 6.dp,
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                                    modifier = Modifier.height(50.dp),
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Download,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            l(uiLanguage, "Offline", "Offline"),
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -704,26 +771,341 @@ fun MapScreen(
             }
         }
 
-        // Current speed bubble while navigating / moving
-        val speed = navState?.currentSpeedMps ?: location?.speedMps
-        if (speed != null && (navState != null || speed > 0.5)) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 6.dp,
+        // =====================================================================
+        // 2. IMMERSIVE ACTIVE NAVIGATION MODE
+        //    Default: ONLY map + route + sleek bottom km/% progress line
+        //    On tap:  Reveals ONLY the essential bars (auto-hides after 6s)
+        // =====================================================================
+        val currentNav = navState
+        if (currentNav != null) {
+            val totalMeters = activeRoute?.distanceMeters?.takeIf { it > 0.0 } ?: currentNav.remainingMeters.coerceAtLeast(1.0)
+            val remainingMeters = currentNav.remainingMeters.coerceIn(0.0, totalMeters)
+            val drivenMeters = (totalMeters - remainingMeters).coerceIn(0.0, totalMeters)
+            val progressFraction = (drivenMeters / totalMeters).toFloat().coerceIn(0f, 1f)
+            val progressPercent = (progressFraction * 100f).toInt().coerceIn(0, 100)
+            val animatedProgress by animateFloatAsState(
+                targetValue = progressFraction,
+                animationSpec = tween(durationMillis = 450),
+                label = "trip-progress",
+            )
+            val eta = activeRoute?.let { formatEta(it) }
+            val speedKmh = ((currentNav.currentSpeedMps ?: location?.speedMps) ?: 0.0) * 3.6
+            val instruction = currentNav.nextInstruction
+
+            // ----- TOP (ONLY on tap): compact essential maneuver banner -----
+            AnimatedVisibility(
+                visible = navBarsVisible && instruction != null,
+                enter = slideInVertically { -it } + fadeIn(tween(200)),
+                exit = slideOutVertically { -it } + fadeOut(tween(200)),
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 14.dp, bottom = 190.dp)
-                    .size(62.dp),
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                Column(
-                    Modifier.fillMaxSize(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Text("${(speed * 3.6).toInt()}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text("km/h", style = MaterialTheme.typography.labelSmall)
+                if (instruction != null) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = NavGlassDark,
+                        shadowElevation = 12.dp,
+                        border = BorderStroke(1.dp, NavGlassBorder),
+                        modifier = Modifier.clickable { navBarsInteractionTick++ },
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(50.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(NavAccentBlue.copy(alpha = 0.2f))
+                                    .border(1.dp, NavAccentBlue.copy(alpha = 0.55f), RoundedCornerShape(16.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    maneuverIcon(instruction.modifier),
+                                    contentDescription = null,
+                                    Modifier.size(28.dp),
+                                    tint = Color.White,
+                                )
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    InstructionLocalizer.localize(
+                                        instruction,
+                                        voiceLanguage,
+                                        currentNav.nextInstructionDistanceMeters,
+                                    ),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                currentNav.nextInstructionDistanceMeters?.takeIf { it > 0 }?.let { dist ->
+                                    Text(
+                                        if (dist >= 1000) "${formatKm(dist)} km" else "${dist.toInt()} m",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = NavAccentCyan,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                            currentNav.speedLimitKmh?.let { limit ->
+                                Spacer(Modifier.width(10.dp))
+                                Box(
+                                    Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White)
+                                        .border(4.dp, Color(0xFFD63636), CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        "$limit",
+                                        color = Color(0xFF111111),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 15.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+
+            // ----- RIGHT (ONLY on tap): minimal recenter / 3D / voice pill -----
+            AnimatedVisibility(
+                visible = navBarsVisible,
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(200)),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 12.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = NavGlassDark,
+                    shadowElevation = 8.dp,
+                    border = BorderStroke(1.dp, NavGlassBorder),
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        IconButton(onClick = {
+                            follow = true
+                            followCentered = false
+                            recenterTick++
+                            navBarsInteractionTick++
+                        }) {
+                            Icon(
+                                Icons.Filled.MyLocation,
+                                contentDescription = l(uiLanguage, "Zentrieren", "Recenter"),
+                                tint = if (follow) NavAccentCyan else Color.White.copy(alpha = 0.75f),
+                            )
+                        }
+                        IconButton(onClick = {
+                            threeD = !threeD
+                            if (follow) {
+                                followCentered = false
+                                recenterTick++
+                            }
+                            navBarsInteractionTick++
+                        }) {
+                            Icon(
+                                Icons.Filled.Navigation,
+                                contentDescription = "3D",
+                                tint = if (threeD) NavAccentCyan else Color.White.copy(alpha = 0.75f),
+                            )
+                        }
+                        IconButton(onClick = {
+                            val next = !voiceEnabled
+                            NavigationController.voiceEnabled = next
+                            scope.launch { vm.preferences.setVoiceEnabled(next) }
+                            navBarsInteractionTick++
+                        }) {
+                            Icon(
+                                if (voiceEnabled) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
+                                contentDescription = l(uiLanguage, "Sprache", "Voice"),
+                                tint = if (voiceEnabled) Color.White else Color(0xFFFF8A80),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ----- BOTTOM: ALWAYS shows the sleek km/% trip progress line! -----
+            //       When tapped (`navBarsVisible`), expands to show speed + End button.
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                AnimatedVisibility(
+                    visible = navBarsVisible,
+                    enter = slideInVertically { it / 2 } + fadeIn(tween(180)),
+                    exit = slideOutVertically { it / 2 } + fadeOut(tween(160)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // Compact live speed bubble
+                        Surface(
+                            shape = CircleShape,
+                            color = NavGlassDark,
+                            shadowElevation = 8.dp,
+                            border = BorderStroke(1.dp, NavGlassBorder),
+                            modifier = Modifier.size(56.dp),
+                        ) {
+                            Column(
+                                Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    "${speedKmh.toInt()}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 18.sp,
+                                    lineHeight = 18.sp,
+                                )
+                                Text(
+                                    "km/h",
+                                    color = Color.White.copy(alpha = 0.65f),
+                                    fontSize = 9.sp,
+                                    lineHeight = 10.sp,
+                                )
+                            }
+                        }
+
+                        // Prominent End Navigation button
+                        Button(
+                            onClick = { vm.stopNavigation() },
+                            shape = RoundedCornerShape(22.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = NavStopRed),
+                            elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(54.dp),
+                        ) {
+                            Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                l(uiLanguage, "Navigation beenden", "End navigation"),
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+
+                // Always-visible sleek bottom progress line (km + % of total trip)
+                TripProgressLine(
+                    progress = animatedProgress,
+                    percent = progressPercent,
+                    drivenMeters = drivenMeters,
+                    remainingMeters = remainingMeters,
+                    totalMeters = totalMeters,
+                    eta = eta,
+                    onClick = {
+                        navBarsVisible = !navBarsVisible
+                        if (navBarsVisible) navBarsInteractionTick++
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Ultra-clean minimal bottom progress line for active navigation.
+ * Shows the animated percentage bar + driven/total km + remaining km + ETA.
+ */
+@Composable
+private fun TripProgressLine(
+    progress: Float,
+    percent: Int,
+    drivenMeters: Double,
+    remainingMeters: Double,
+    totalMeters: Double,
+    eta: String?,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = NavGlassDark,
+        shadowElevation = 10.dp,
+        border = BorderStroke(1.dp, NavGlassBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Track with glowing gradient fill
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Color.White.copy(alpha = 0.16f)),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(progress.coerceAtLeast(0.01f))
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(NavAccentBlue, NavAccentCyan),
+                            ),
+                        ),
+                )
+            }
+
+            // Crisp single-row telemetry: percentage | driven / total km | remaining · ETA
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "$percent %",
+                        color = NavAccentCyan,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp,
+                    )
+                    Text(
+                        "${formatKm(drivenMeters)} / ${formatKm(totalMeters)} km",
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Text(
+                    buildString {
+                        append("${formatKm(remainingMeters)} km")
+                        eta?.let { append(" · $it") }
+                    },
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
@@ -731,27 +1113,37 @@ fun MapScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeWorkPill(
+private fun QuickChip(
     icon: ImageVector,
     label: String,
-    modifier: Modifier = Modifier,
+    tint: Color,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 6.dp,
-        modifier = modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        shadowElevation = 4.dp,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+        modifier = if (onLongClick != null) {
+            Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        } else {
+            Modifier.clickable(onClick = onClick)
+        },
     ) {
         Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
         ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            Icon(icon, contentDescription = null, Modifier.size(16.dp), tint = tint)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -763,13 +1155,11 @@ private fun categoryChips(lang: AppLanguage): List<CategoryChip> = listOf(
     CategoryChip(PlaceCategory.RESTAURANT, Icons.Filled.Restaurant, l(lang, "Essen", "Food")),
     CategoryChip(PlaceCategory.CAFE, Icons.Filled.LocalCafe, l(lang, "Café", "Cafe")),
     CategoryChip(PlaceCategory.PARKING, Icons.Filled.LocalParking, l(lang, "Parken", "Parking")),
-    CategoryChip(PlaceCategory.CHARGING, Icons.Filled.EvStation, l(lang, "Ladestation", "EV charging")),
+    CategoryChip(PlaceCategory.CHARGING, Icons.Filled.EvStation, l(lang, "Laden", "EV")),
     CategoryChip(PlaceCategory.HOTEL, Icons.Filled.Hotel, l(lang, "Hotels", "Hotels")),
     CategoryChip(PlaceCategory.STATION, Icons.Filled.Train, l(lang, "Bahnhof", "Station")),
-    CategoryChip(PlaceCategory.SHOP, Icons.Filled.ShoppingBag, l(lang, "Shoppen", "Shopping")),
+    CategoryChip(PlaceCategory.SHOP, Icons.Filled.ShoppingBag, l(lang, "Shoppen", "Shop")),
 )
-
-private fun PlaceCategory.sTrainsCategory(): String = STATION
 
 private fun maneuverIcon(modifier: TurnModifier?): ImageVector = when (modifier) {
     TurnModifier.LEFT, TurnModifier.SLIGHT_LEFT, TurnModifier.SHARP_LEFT -> Icons.Filled.TurnLeft
@@ -777,12 +1167,12 @@ private fun maneuverIcon(modifier: TurnModifier?): ImageVector = when (modifier)
     else -> Icons.Filled.ArrowUpward
 }
 
-private fun cameraPositionFor(fix: LocationFix, threeD: Boolean, zoom: Double = 16.0): CameraPosition =
+private fun cameraPositionFor(fix: LocationFix, threeD: Boolean, zoom: Double = 16.5): CameraPosition =
     CameraPosition.Builder()
         .target(LatLng(fix.position.latitude, fix.position.longitude))
         .zoom(zoom)
         .bearing(fix.bearingDeg ?: 0.0)
-        .tilt(if (threeD) 45.0 else 0.0)
+        .tilt(if (threeD) 48.0 else 0.0)
         .build()
 
 private fun pointCollection(point: dev.midonav.core.model.LatLng?): FeatureCollection =
@@ -810,22 +1200,26 @@ private fun applyRouteToStyle(style: Style, route: RouteResult?) {
         style.addLayerBelow(
             LineLayer(ROUTE_CASING_LAYER, ROUTE_SOURCE).withProperties(
                 PropertyFactory.lineColor("#FFFFFF"),
-                PropertyFactory.lineWidth(10f),
-                PropertyFactory.lineOpacity(0.9f),
+                PropertyFactory.lineWidth(11f),
+                PropertyFactory.lineOpacity(0.92f),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             ),
             ROUTE_LAYER,
         )
         style.addLayer(
             LineLayer(ROUTE_LAYER, ROUTE_SOURCE).withProperties(
                 PropertyFactory.lineColor("#1E96FC"),
-                PropertyFactory.lineWidth(6f),
+                PropertyFactory.lineWidth(6.5f),
                 PropertyFactory.lineOpacity(0.98f),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             ),
         )
         style.addSource(GeoJsonSource(START_SOURCE, pointCollection(points.firstOrNull())))
         style.addLayer(
             CircleLayer("midonav-start-circle", START_SOURCE).withProperties(
-                PropertyFactory.circleRadius(9f),
+                PropertyFactory.circleRadius(8f),
                 PropertyFactory.circleColor("#1E96FC"),
                 PropertyFactory.circleStrokeWidth(3f),
                 PropertyFactory.circleStrokeColor("#FFFFFF"),
@@ -834,9 +1228,9 @@ private fun applyRouteToStyle(style: Style, route: RouteResult?) {
         style.addSource(GeoJsonSource(END_SOURCE, pointCollection(points.lastOrNull())))
         style.addLayer(
             CircleLayer("midonav-end-circle", END_SOURCE).withProperties(
-                PropertyFactory.circleRadius(9f),
-                PropertyFactory.circleColor("#D64545"),
-                PropertyFactory.circleStrokeWidth(3f),
+                PropertyFactory.circleRadius(10f),
+                PropertyFactory.circleColor("#E04848"),
+                PropertyFactory.circleStrokeWidth(3.5f),
                 PropertyFactory.circleStrokeColor("#FFFFFF"),
             ),
         )
@@ -847,8 +1241,6 @@ private fun applyRouteToStyle(style: Style, route: RouteResult?) {
     }
 }
 
-private const val TARGET_SOURCE = "midonav-target"
-
 private fun applyTargetToStyle(style: Style, point: dev.midonav.core.model.LatLng?) {
     val collection = pointCollection(point)
     val existing = style.getSource(TARGET_SOURCE) as? GeoJsonSource
@@ -857,7 +1249,7 @@ private fun applyTargetToStyle(style: Style, point: dev.midonav.core.model.LatLn
         style.addLayer(
             CircleLayer("midonav-target-circle", TARGET_SOURCE).withProperties(
                 PropertyFactory.circleRadius(11f),
-                PropertyFactory.circleColor("#D64545"),
+                PropertyFactory.circleColor("#E04848"),
                 PropertyFactory.circleStrokeWidth(4f),
                 PropertyFactory.circleStrokeColor("#FFFFFF"),
             ),
