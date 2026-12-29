@@ -37,6 +37,8 @@ object MapStyles {
         val arterial: String,
         val building: String,
         val boundary: String,
+        val label: String,
+        val labelHalo: String,
     )
 
     private val DAY = Palette(
@@ -46,6 +48,7 @@ object MapStyles {
         road = "#ffffff", roadCasing = "#c7cdd6",
         motorway = "#f5a623", trunk = "#f08a4b", arterial = "#ffd76e",
         building = "#ddd6c9", boundary = "#b3b8c4",
+        label = "#33415c", labelHalo = "#ffffff",
     )
     private val NIGHT = Palette(
         background = "#0b1220", water = "#14375c", land = "#111a2a",
@@ -54,14 +57,19 @@ object MapStyles {
         road = "#7d8aa3", roadCasing = "#2c3a52",
         motorway = "#c98a2e", trunk = "#c0763e", arterial = "#8a7a45",
         building = "#26334a", boundary = "#33415c",
+        label = "#d7e5f7", labelHalo = "#0b1220",
     )
 
     /**
      * Builds a MapLibre style JSON (OpenMapTiles schema) whose tile source is
      * [tilesTemplate] (e.g. an mbtiles:// URL for a downloaded region pack).
      */
-    fun packStyle(tilesTemplate: String, dark: Boolean): String {
+    fun packStyle(tilesTemplate: String, dark: Boolean, maxZoom: Int = 14): String {
         val p = if (dark) NIGHT else DAY
+        // The source maxzoom must equal the downloaded zoom: MapLibre then
+        // overzooms those tiles at street level instead of requesting tiles
+        // that were never downloaded (which left the map empty when zooming).
+        val sourceMaxZoom = if (maxZoom in 1..14) maxZoom else 14
         fun q(s: String) = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
         // Match expression on the OpenMapTiles "class" property:
         // ["match",["get","class"],"a",<outA>,"b",<outB>,<default>]
@@ -101,13 +109,14 @@ object MapStyles {
         {
           "version": 8,
           "name": "MidoNav ${if (dark) "night" else "day"}",
+          "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
           "sources": {
             "openmaptiles": {
               "type": "vector",
               "scheme": "xyz",
               "tiles": [${q(tilesTemplate)}],
               "minzoom": 0,
-              "maxzoom": 14
+              "maxzoom": $sourceMaxZoom
             }
           },
           "layers": [
@@ -120,7 +129,9 @@ object MapStyles {
             {"id":"boundary","type":"line","source":"openmaptiles","source-layer":"boundary","paint":{"line-color":${q(p.boundary)},"line-width":["interpolate",["linear"],["zoom"],3,0.5,10,1.4],"line-dasharray":[2,1.5]}},
             {"id":"roads-casing","type":"line","source":"openmaptiles","source-layer":"transportation","paint":{"line-color":${q(p.roadCasing)},"line-width":["interpolate",["linear"],["zoom"],8,0.8,14,5.2]}},
             ${roadLayer("roads", roadColor, "8,0.6,12,2.2,14,4.4")},
-            {"id":"buildings","type":"fill","source":"openmaptiles","source-layer":"building","minzoom":13,"paint":{"fill-color":${q(p.building)},"fill-opacity":0.9}}
+            {"id":"buildings","type":"fill","source":"openmaptiles","source-layer":"building","minzoom":13,"paint":{"fill-color":${q(p.building)},"fill-opacity":0.9}},
+            {"id":"place-labels","type":"symbol","source":"openmaptiles","source-layer":"place","minzoom":8,"layout":{"text-field":["get","name:latin"],"text-font":["Noto Sans Regular"],"text-size":["interpolate",["linear"],["zoom"],8,10,12,13,16,18],"text-max-width":8},"paint":{"text-color":${q(p.label)},"text-halo-color":${q(p.labelHalo)},"text-halo-width":1.4}},
+            {"id":"road-labels","type":"symbol","source":"openmaptiles","source-layer":"transportation_name","minzoom":11,"layout":{"text-field":["get","name:latin"],"text-font":["Noto Sans Regular"],"text-size":["interpolate",["linear"],["zoom"],11,9,16,12],"text-rotation-alignment":"map","text-ignore-placement":true},"paint":{"text-color":${q(p.label)},"text-halo-color":${q(p.labelHalo)},"text-halo-width":1.2}}
           ]
         }
         """.trimIndent()

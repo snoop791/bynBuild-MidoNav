@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.os.StatFs
+import dev.midonav.core.model.LatLng
+import dev.midonav.core.model.distanceTo
 import dev.midonav.core.network.DownloadClient
 import dev.midonav.core.network.DownloadProgress
 import dev.midonav.core.security.Hashing
@@ -12,6 +14,7 @@ import dev.midonav.core.security.checksumMatches
 import dev.midonav.storage.InstalledRegion
 import dev.midonav.storage.RegionDao
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -22,8 +25,10 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -236,6 +241,28 @@ class RegionManager(
         }
         db.close()
 
+        // Tiles alone make a map to look at, not to navigate with. Small and
+        // medium regions therefore also fetch their offline search index and
+        // routing graph (Overpass) during the same download. Large
+        // states/countries would exceed Overpass time/memory limits; they
+        // stay tiles-only and rely on the online search/routing services.
+        // A failure here must never fail the tile download itself.
+        if (bboxAreaKm2(entry) <= 2000.0) {
+            runCatching { fetchPlaces(entry)?.let { File(staging, "places.json").writeText(it.toString()) } }
+            runCatching { fetchGraph(entry)?.let { File(staging, "graph.json").writeText(it.toString()) } }
+        }
+        if (!File(staging, "places.json").isFile && bboxAreaKm2(entry) > 2000.0) {
+            // Large regions: stream the catalog's Geofabrik PBF extract and
+            // pull the search index straight out of it (single HTTPS stream,
+            // no temp file). This is what makes offline search work after
+            // downloading a whole state/country, not just the surroundings.
+            runCatching { fetchPlacesFromPbf(entry, staging) }
+        }
+        if (!File(staging, "places.json").isFile) {
+            // Last resort: derive places from the vector tiles just downloaded.
+            runCatching { buildPlacesFromMvt(dbFile, staging) }
+        }
+
         val sha = Hashing.sha256(dbFile)
         val meta = PackMeta(
             regionId = entry.id,
@@ -258,6 +285,321 @@ class RegionManager(
             ),
         )
         meta
+    }
+
+    // ---------------------------------------------------------------
+    // Offline search + routing data via Overpass (small/medium regions)
+    // ---------------------------------------------------------------
+
+    private fun bboxAreaKm2(entry: RegionCatalogEntry): Double {
+        val midLatRad = Math.toRadians((entry.minLat + entry.maxLat) / 2.0)
+        val widthKm = (entry.maxLon - entry.minLon) * 111.32 * kotlin.math.cos(midLatRad)
+        val heightKm = (entry.maxLat - entry.minLat) * 110.57
+        return widthKm * heightKm
+    }
+
+    private fun bboxString(entry: RegionCatalogEntry): String = String.format(
+        java.util.Locale.US, "%.6f,%.6f,%.6f,%.6f",
+        entry.minLat, entry.minLon, entry.maxLat, entry.maxLon,
+    )
+
+    private suspend fun fetchOverpass(query: String): JSONObject = withContext(Dispatchers.IO) {
+        val body = FormBody.Builder().add("data", query).build()
+        val request = Request.Builder()
+            .url("https://overpass-api.de/api/interpreter")
+            .header("User-Agent", "MidoNav/1.1.0 (Android offline data builder)")
+            .post(body)
+            .build()
+        val call = http.newCall(request)
+        call.timeout().timeout(240_000, TimeUnit.MILLISECONDS)
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Overpass HTTP ${response.code}")
+                val text = response.body?.string() ?: throw IOException("Overpass empty answer")
+                JSONObject(text)
+            }
+        } catch (e: Exception) {
+            call.cancel()
+            throw e
+        }
+    }
+
+    private suspend fun fetchPlaces(entry: RegionCatalogEntry): JSONArray? {
+        val bbox = bboxString(entry)
+        val query = "[out:json][timeout:150];(" +
+            "nwr[\"addr:street\"][\"addr:housenumber\"]($bbox);" +
+            "nwr[\"amenity\"~\"fuel|parking|restaurant|cafe|hospital|pharmacy|charging_station\"]($bbox);" +
+            "nwr[\"tourism\"=\"hotel\"]($bbox);" +
+            "nwr[\"railway\"=\"station\"]($bbox);" +
+            "nwr[\"aeroway\"=\"aerodrome\"]($bbox);" +
+            "nwr[\"shop\"][\"name\"]($bbox);" +
+            ");out center tags 100000;"
+        val elements = fetchOverpass(query).optJSONArray("elements") ?: return null
+        if (elements.length() > 150_000) return null
+        val places = JSONArray()
+        for (i in 0 until elements.length()) {
+            if (places.length() >= 100_000) break
+            val el = elements.optJSONObject(i) ?: continue
+            val center = el.optJSONObject("center")
+            val lat = if (center != null) center.optDouble("lat", Double.NaN) else el.optDouble("lat", Double.NaN)
+            val lon = if (center != null) center.optDouble("lon", Double.NaN) else el.optDouble("lon", Double.NaN)
+            if (lat.isNaN() || lon.isNaN()) continue
+            val tagsJson = el.optJSONObject("tags") ?: continue
+            val tags = HashMap<String, String>()
+            tagsJson.keys().forEach { k -> tags[k] = tagsJson.optString(k) }
+            placeJson("${el.optString("type")}/${el.optLong("id")}", lat, lon, tags)?.let { places.put(it) }
+        }
+        return places.takeIf { it.length() > 0 }
+    }
+
+    private fun placeJson(id: String, lat: Double, lon: Double, tags: Map<String, String>): JSONObject? {
+        fun tag(key: String): String = tags[key] ?: ""
+        val street = tag("addr:street").takeIf { it.isNotBlank() }
+        val houseNumber = tag("addr:housenumber").takeIf { it.isNotBlank() }
+        val name = tag("name").ifBlank {
+            listOfNotNull(street, houseNumber).joinToString(" ")
+        }.ifBlank { tag("operator") }
+        if (name.isBlank()) return null
+        val place = JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("category", categoryOf(tags))
+            .put("lat", lat)
+            .put("lon", lon)
+        street?.let { place.put("street", it) }
+        houseNumber?.let { place.put("houseNumber", it) }
+        listOf("addr:city", "addr:town", "addr:village")
+            .firstNotNullOfOrNull { tag(it).takeIf { s -> s.isNotBlank() } }
+            ?.let { place.put("city", it) }
+        tag("addr:postcode").takeIf { it.isNotBlank() }?.let { place.put("postcode", it) }
+        tag("operator").takeIf { it.isNotBlank() }?.let { place.put("operator", it) }
+        tag("phone").ifBlank { tag("contact:phone") }.takeIf { it.isNotBlank() }?.let { place.put("phone", it) }
+        tag("website").ifBlank { tag("contact:website") }.takeIf { it.isNotBlank() }?.let { place.put("website", it) }
+        return place
+    }
+
+    private fun categoryOf(tags: Map<String, String>): String = when (tags["amenity"]) {
+        "fuel" -> "fuel"
+        "parking" -> "parking"
+        "restaurant", "fast_food" -> "restaurant"
+        "cafe" -> "cafe"
+        "hospital" -> "hospital"
+        "pharmacy" -> "pharmacy"
+        "charging_station" -> "charging_station"
+        else -> when {
+            tags["tourism"] == "hotel" -> "hotel"
+            tags["railway"] == "station" -> "station"
+            tags["aeroway"] == "aerodrome" -> "airport"
+            !tags["shop"].isNullOrBlank() -> "shop"
+            else -> "address"
+        }
+    }
+
+    private suspend fun fetchGraph(entry: RegionCatalogEntry): JSONObject? {
+        val bbox = bboxString(entry)
+        val query = "[out:json][timeout:180];way[\"highway\"]($bbox);out body;>;out skel qt;"
+        val elements = fetchOverpass(query).optJSONArray("elements") ?: return null
+        if (elements.length() > 1_200_000) return null
+        val nodes = HashMap<Long, LatLng>()
+        val ways = ArrayList<JSONObject>()
+        for (i in 0 until elements.length()) {
+            val el = elements.optJSONObject(i) ?: continue
+            when (el.optString("type")) {
+                "node" -> nodes[el.optLong("id")] = LatLng(el.optDouble("lat"), el.optDouble("lon"))
+                "way" -> ways.add(el)
+            }
+        }
+        val edges = JSONArray()
+        val usedNodes = LinkedHashSet<Long>()
+        var edgeId = 1L
+        for (way in ways) {
+            if (edges.length() > 500_000) return null
+            val tags = way.optJSONObject("tags") ?: continue
+            val highway = tags.optString("highway")
+            val cls = roadClassOf(highway) ?: continue
+            val access = accessOf(tags, highway, cls)
+            if (access.isEmpty()) continue
+            val ids = way.optJSONArray("nodes") ?: continue
+            val onewayRaw = tags.optString("oneway")
+            val reversed = onewayRaw == "-1"
+            val oneway = onewayRaw == "yes" || onewayRaw == "true" || reversed ||
+                tags.optString("junction") == "roundabout"
+            val maxSpeed = maxSpeedOf(tags.optString("maxspeed"))
+            val name = tags.optString("name")
+            val accJson = JSONArray()
+            access.forEach { accJson.put(it) }
+            for (j in 0 until ids.length() - 1) {
+                val a = ids.optLong(j)
+                val b = ids.optLong(j + 1)
+                val pa = nodes[a] ?: continue
+                val pb = nodes[b] ?: continue
+                val dist = pa.distanceTo(pb)
+                if (dist < 0.5) continue
+                val edge = JSONObject()
+                    .put("id", edgeId++)
+                    .put("from", if (reversed) b else a)
+                    .put("to", if (reversed) a else b)
+                    .put("dist", kotlin.math.round(dist * 10) / 10.0)
+                    .put("cls", cls)
+                    .put("max", maxSpeed)
+                    .put("oneway", oneway)
+                    .put("acc", accJson)
+                    .put("toll", tags.optString("toll") == "yes")
+                    .put("ferry", false)
+                    .put("name", if (name.isNotBlank()) JSONObject().put("de", name) else JSONObject())
+                edges.put(edge)
+                usedNodes.add(a)
+                usedNodes.add(b)
+            }
+        }
+        if (edges.length() == 0) return null
+        val nodesJson = JSONArray()
+        for (id in usedNodes) {
+            val p = nodes[id] ?: continue
+            nodesJson.put(
+                JSONObject().put("id", id).put("lat", p.latitude).put("lon", p.longitude).put("r", false),
+            )
+        }
+        return JSONObject()
+            .put("region", entry.id)
+            .put("generator", "midonav-overpass/1.0")
+            .put("nodes", nodesJson)
+            .put("edges", edges)
+            .put("restrictions", JSONArray())
+    }
+
+    private fun roadClassOf(highway: String): String? = when (highway) {
+        "motorway", "motorway_link" -> "MOTORWAY"
+        "trunk", "trunk_link" -> "TRUNK"
+        "primary", "primary_link" -> "PRIMARY"
+        "secondary", "secondary_link" -> "SECONDARY"
+        "tertiary", "tertiary_link" -> "TERTIARY"
+        "residential" -> "RESIDENTIAL"
+        "living_street" -> "LIVING_STREET"
+        "service" -> "SERVICE"
+        "unclassified" -> "UNCLASSIFIED"
+        "track" -> "TRACK"
+        "pedestrian" -> "PEDESTRIAN"
+        "footway", "path", "cycleway", "steps", "corridor", "bridleway", "crossing" -> "PATH"
+        else -> null
+    }
+
+    private fun accessOf(tags: JSONObject, highway: String, cls: String): List<String> {
+        fun tag(key: String): String = tags.optString(key)
+        if (tag("access") == "no" || tag("access") == "private") return emptyList()
+        val acc = mutableSetOf<String>()
+        when (highway) {
+            "cycleway" -> acc += listOf("bike", "foot")
+            "footway", "pedestrian", "steps", "corridor", "bridleway", "crossing" -> acc += listOf("foot", "hiking")
+            "path" -> acc += listOf("foot", "hiking", "bike")
+            else -> when (cls) {
+                "MOTORWAY", "TRUNK" -> acc += listOf("car", "motorcycle")
+                "TRACK" -> acc += listOf("foot", "hiking", "bike")
+                "PEDESTRIAN" -> acc += listOf("foot", "hiking")
+                else -> acc += listOf("car", "motorcycle", "bike", "foot")
+            }
+        }
+        if (tag("motor_vehicle") == "no") { acc.remove("car"); acc.remove("motorcycle") }
+        if (tag("motorcycle") == "no") acc.remove("motorcycle")
+        if (tag("bicycle") == "no") acc.remove("bike")
+        if (tag("foot") == "no") acc.remove("foot")
+        if (tag("hiking") == "no") acc.remove("hiking")
+        if (tag("vehicle") == "no") { acc.remove("car"); acc.remove("motorcycle"); acc.remove("bike") }
+        return acc.toList()
+    }
+
+    private fun maxSpeedOf(raw: String): Double = when (raw) {
+        "DE:motorway" -> 130.0
+        "DE:rural" -> 100.0
+        "DE:urban" -> 50.0
+        "walk" -> 5.0
+        else -> raw.toDoubleOrNull() ?: 0.0
+    }
+
+    /**
+     * Streams the catalog entry's Geofabrik PBF extract and extracts a search
+     * index (places.json) for large regions where Overpass would be too big.
+     */
+    private suspend fun fetchPlacesFromPbf(entry: RegionCatalogEntry, stagingDir: File): Boolean =
+        withContext(Dispatchers.IO) {
+            if (entry.sourcePbfUrl.isBlank()) return@withContext false
+            val request = Request.Builder()
+                .url(entry.sourcePbfUrl)
+                .header("User-Agent", "MidoNav/1.1.0 (Android offline data builder)")
+                .build()
+            val parentJob = coroutineContext[Job]
+            val places = http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("PBF HTTP ${response.code}")
+                val stream = response.body?.byteStream()?.buffered()
+                    ?: throw IOException("PBF empty answer")
+                OsmPbfParser.parsePlaces(stream, maxPlaces = 150_000) {
+                    parentJob?.isActive == true
+                }
+            }
+            if (places.isEmpty()) return@withContext false
+            val arr = JSONArray()
+            places.forEachIndexed { idx, p ->
+                placeJson("pbf/$idx", p.lat, p.lon, p.tags)?.let { arr.put(it) }
+            }
+            if (arr.length() == 0) return@withContext false
+            File(stagingDir, "places.json").writeText(arr.toString())
+            true
+        }
+
+    /**
+     * Builds (or rebuilds) places.json for an installed region from its
+     * downloaded vector tiles. Used lazily on first offline search for
+     * regions that were downloaded as tiles only.
+     */
+    suspend fun buildPlacesFromTilesIfMissing(regionId: String): Boolean = withContext(Dispatchers.IO) {
+        if (placesFile(regionId) != null) return@withContext true
+        val tiles = tilesFile(regionId) ?: return@withContext false
+        buildPlacesFromMvt(tiles, regionDir(regionId))
+    }
+
+    private suspend fun buildPlacesFromMvt(dbFile: File, outDir: File): Boolean = withContext(Dispatchers.IO) {
+        if (!dbFile.isFile) return@withContext false
+        val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
+        try {
+            var maxZoom = -1
+            db.rawQuery("SELECT MAX(zoom_level) FROM tiles", null).use { c ->
+                if (c.moveToFirst()) maxZoom = c.getInt(0)
+            }
+            if (maxZoom < 0) return@withContext false
+            val seen = HashSet<String>()
+            val arr = JSONArray()
+            db.rawQuery(
+                "SELECT tile_column, tile_row, tile_data FROM tiles WHERE zoom_level = ?",
+                arrayOf(maxZoom.toString()),
+            ).use { cursor ->
+                while (cursor.moveToNext() && arr.length() < 80_000) {
+                    val tx = cursor.getInt(0)
+                    val tmsRow = cursor.getInt(1)
+                    val ty = (1 shl maxZoom) - 1 - tmsRow
+                    val data = cursor.getBlob(2) ?: continue
+                    for (p in MvtParser.parseTilePlaces(data, maxZoom, tx, ty)) {
+                        val key = "${p.name.lowercase()}|" +
+                            "${kotlin.math.round(p.lat * 10000)}|${kotlin.math.round(p.lon * 10000)}"
+                        if (!seen.add(key)) continue
+                        val o = JSONObject()
+                            .put("id", "mvt/${seen.size}")
+                            .put("name", p.name)
+                            .put("category", p.category)
+                            .put("lat", p.lat)
+                            .put("lon", p.lon)
+                        p.street?.let { o.put("street", it) }
+                        p.houseNumber?.let { o.put("houseNumber", it) }
+                        arr.put(o)
+                        if (arr.length() >= 80_000) break
+                    }
+                }
+            }
+            if (arr.length() == 0) return@withContext false
+            File(outDir, "places.json").writeText(arr.toString())
+            true
+        } finally {
+            db.close()
+        }
     }
 
     private fun fetchPlanetTiles(): PlanetTiles {

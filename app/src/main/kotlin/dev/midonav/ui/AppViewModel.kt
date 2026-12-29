@@ -9,6 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.midonav.core.locale.AppLanguage
 import dev.midonav.core.model.LatLng
+import dev.midonav.core.model.bearingTo
+import dev.midonav.core.model.distanceTo
 import dev.midonav.core.network.DownloadProgress
 import dev.midonav.core.network.OkHttpDownloadClient
 import dev.midonav.core.prefs.AppPreferences
@@ -29,6 +31,7 @@ import dev.midonav.routing.model.RoadGraph
 import dev.midonav.routing.model.RouteStrategy
 import dev.midonav.routing.model.VehicleProfile
 import dev.midonav.routing.model.VehicleType
+import dev.midonav.search.NominatimFactory
 import dev.midonav.search.OfflinePlaceIndex
 import dev.midonav.search.PhotonFactory
 import dev.midonav.search.Place
@@ -58,6 +61,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import org.json.JSONArray
+import org.json.JSONObject
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -113,6 +118,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _searchResults = MutableStateFlow<List<SearchHit>>(emptyList())
     val searchResults: StateFlow<List<SearchHit>> = _searchResults
 
+    /** True while a search (live suggestions) runs — drives progress UI. */
+    private val _searchBusy = MutableStateFlow(false)
+    val searchBusy: StateFlow<Boolean> = _searchBusy
+
+    /** True while a route calculation runs — disables the button, shows progress. */
+    private val _routingBusy = MutableStateFlow(false)
+    val routingBusy: StateFlow<Boolean> = _routingBusy
+
+    private var searchJob: Job? = null
+
+    /** UI language cached synchronously so one-shot messages can localize. */
+    val uiLanguageState: StateFlow<AppLanguage> = preferences.uiLanguage
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppLanguage.EN)
+
+    private fun tr(de: String, en: String): String =
+        if (uiLanguageState.value == AppLanguage.DE) de else en
+
+    val distanceUnitState: StateFlow<String> = preferences.distanceUnit
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "metric")
+
+    // ----- Home / work places (set from search, routed to from the map) -----
+
+    private val homeWorkPrefs = app.getSharedPreferences("midonav_home_work", Context.MODE_PRIVATE)
+
+    private fun loadHomeWork(kind: String): Pair<LatLng, String>? {
+        val lat = homeWorkPrefs.getString("${kind}_lat", null)?.toDoubleOrNull() ?: return null
+        val lon = homeWorkPrefs.getString("${kind}_lon", null)?.toDoubleOrNull() ?: return null
+        return LatLng(lat, lon) to (homeWorkPrefs.getString("${kind}_label", "") ?: "")
+    }
+
+    private val _homePlace = MutableStateFlow(loadHomeWork("home"))
+    val homePlace: StateFlow<Pair<LatLng, String>?> = _homePlace
+    private val _workPlace = MutableStateFlow(loadHomeWork("work"))
+    val workPlace: StateFlow<Pair<LatLng, String>?> = _workPlace
+
+    /** Next search result is saved as home/work instead of becoming a route goal. */
+    private val _pendingHomeWork = MutableStateFlow<String?>(null)
+    val pendingHomeWork: StateFlow<String?> = _pendingHomeWork
+
+    fun setPendingHomeWork(kind: String?) {
+        _pendingHomeWork.value = kind
+    }
+
+    fun saveHomeWork(kind: String, point: LatLng, label: String) {
+        homeWorkPrefs.edit()
+            .putString("${kind}_lat", point.latitude.toString())
+            .putString("${kind}_lon", point.longitude.toString())
+            .putString("${kind}_label", label)
+            .apply()
+        if (kind == "home") _homePlace.value = point to label else _workPlace.value = point to label
+        _pendingHomeWork.value = null
+        _message.value = tr(
+            if (kind == "home") "Zuhause gespeichert" else "Arbeit gespeichert",
+            if (kind == "home") "Home saved" else "Work saved",
+        )
+    }
+
+    fun clearHomeWork(kind: String) {
+        homeWorkPrefs.edit().remove("${kind}_lat").remove("${kind}_lon").remove("${kind}_label").apply()
+        if (kind == "home") _homePlace.value = null else _workPlace.value = null
+    }
+
     private val _routes = MutableStateFlow<List<RouteResult>>(emptyList())
     val routes: StateFlow<List<RouteResult>> = _routes
 
@@ -125,6 +192,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setRouteDestination(point: LatLng, label: String) {
         _routeDestination.value = point to label
+    }
+
+    /** Clears a handed-over destination so the route tab does not replay it. */
+    fun clearRouteDestination() {
+        _routeDestination.value = null
     }
 
     private val _tileDownloads = MutableStateFlow<Map<String, TileDownloadUi>>(emptyMap())
@@ -147,15 +219,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var lastRerouteAt: Long = 0L
 
+    private var locationJob: Job? = null
+
     init {
-        viewModelScope.launch {
+        restartLocation()
+        refreshPendingApk()
+    }
+
+    /**
+     * (Re)starts GPS collection. Called on init, when the permission dialog
+     * returns, and on every resume — a flow started before permission was
+     * granted (or while GPS was off) registers no listener and would
+     * otherwise stay silent forever, leaving the UI stuck on "searching".
+     */
+    fun restartLocation() {
+        locationJob?.cancel()
+        loadLastKnownLocation()
+        locationJob = viewModelScope.launch {
             locationProvider.flow().collect { fix ->
                 _location.value = fix
+                checkWrongWay(fix)
                 maybeReroute(fix)
             }
         }
-        loadLastKnownLocation()
-        refreshPendingApk()
     }
 
     private fun loadLastKnownLocation() {
@@ -164,6 +250,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun consumeMessage() {
         _message.value = null
+    }
+
+    fun showMessage(text: String) {
+        _message.value = text
     }
 
     // ---------- offline data ----------
@@ -175,7 +265,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graphCache[meta.regionId]?.let { return@withContext it }
         val file = regionManager.graphFile(meta.regionId) ?: return@withContext null
         runCatching { CompactGraphFormat.toGraph(file.readText()) }
-            .getOrElse { _message.value = "Route data error: ${it.message}"; null }
+            .getOrElse { _message.value = "${tr("Routendaten-Fehler", "Route data error")}: ${it.message}"; null }
             .also { if (it != null) graphCache[meta.regionId] = it }
     }
 
@@ -184,7 +274,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ?: regionManager.installedMetas().firstOrNull()
             ?: return@withContext null
         if (placeIndexRegionId == meta.regionId) return@withContext placeIndex
-        val file = regionManager.placesFile(meta.regionId) ?: return@withContext null
+        var file = regionManager.placesFile(meta.regionId)
+        if (file == null) {
+            // Region was downloaded as tiles only (e.g. a whole state):
+            // build the search index from the downloaded tiles themselves.
+            try {
+                regionManager.buildPlacesFromTilesIfMissing(meta.regionId)
+            } catch (e: Exception) {
+                // fall through to the null check below
+            }
+            file = regionManager.placesFile(meta.regionId)
+        }
+        if (file == null) return@withContext null
         val places = runCatching {
             Json { ignoreUnknownKeys = true }.decodeFromString<List<Place>>(file.readText())
         }.getOrDefault(emptyList())
@@ -279,28 +380,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             regionManager.deleteRegion(entry.id)
             graphCache.remove(entry.id)
             placeIndexRegionId = null
-            _message.value = "${entry.name} deleted"
+            _message.value = tr("${entry.name} gelöscht", "${entry.name} deleted")
         }
     }
 
     // ---------- search ----------
 
     fun search(query: String, category: String? = null) {
-        viewModelScope.launch {
-            val index = ensurePlaceIndex()
-            val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
-            val service = SearchService({ index }, photon)
-            val near = _location.value?.position
-            val onlineEnabled = preferences.onlineSearch.first() &&
-                (isOnWifi() || preferences.downloadOnMobile.first())
-            val lang = preferences.uiLanguage.first().code
-            _searchResults.value = service.search(query, near, category, null, onlineEnabled, lang)
-            if (query.isNotBlank()) historyRepo.record(query, near)
+        // Cancel the previous (possibly still running) search so a slow older
+        // query can never overwrite the results of a newer one (live typing).
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchBusy.value = true
+            try {
+                val index = ensurePlaceIndex()
+                val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
+                val nominatim = runCatching { NominatimFactory.create(http) }.getOrNull()
+                val service = SearchService({ index }, photon, nominatim)
+                val near = _location.value?.position
+                // Online suggestions are tiny requests: allow them on any
+                // connection (not just Wi-Fi) when online search is enabled.
+                // The Wi-Fi-only rule still applies to large map downloads.
+                val onlineEnabled = preferences.onlineSearch.first() && isOnline()
+                val lang = preferences.uiLanguage.first().code
+                _searchResults.value = service.search(query, near, category, null, onlineEnabled, lang)
+                if (query.isNotBlank()) historyRepo.record(query, near)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _searchResults.value = emptyList()
+                _message.value = tr("Suche fehlgeschlagen: ${e.message}", "Search failed: ${e.message}")
+            } finally {
+                _searchBusy.value = false
+            }
         }
     }
 
-    private fun isOnWifi(): Boolean = runCatching {
-        dev.midonav.core.connectivity.ConnectivityMonitor(getApplication()).current().isWifi
+    private fun isOnline(): Boolean = runCatching {
+        dev.midonav.core.connectivity.ConnectivityMonitor(getApplication()).current().available
     }.getOrDefault(false)
 
     /** Online routing/search data may only flow over unmetered links unless the user opted into mobile downloads. */
@@ -322,19 +439,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * localized category keyword near the current position.
      */
     fun searchNearbyCategory(category: String) {
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchBusy.value = true
+            try {
             val near = _location.value?.position
             val index = ensurePlaceIndex()
             val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
+            val nominatim = runCatching { NominatimFactory.create(http) }.getOrNull()
             val lang = preferences.uiLanguage.first().code
-            val onlineEnabled = preferences.onlineSearch.first() &&
-                (isOnWifi() || preferences.downloadOnMobile.first())
+            val onlineEnabled = preferences.onlineSearch.first() && isOnline()
             _searchResults.value = if (index != null) {
-                SearchService({ index }, photon)
+                SearchService({ index }, photon, nominatim)
                     .search("", near, category, null, onlineEnabled, lang)
             } else {
-                SearchService({ null }, photon)
+                SearchService({ null }, photon, nominatim)
                     .search(categoryKeyword(category), near, null, null, onlineEnabled, lang)
+            }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _searchResults.value = emptyList()
+            } finally {
+                _searchBusy.value = false
             }
         }
     }
@@ -374,6 +501,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         includeChargingStop: Boolean,
     ) {
         viewModelScope.launch {
+          try {
+            _routingBusy.value = true
             val german = preferences.uiLanguage.first() == AppLanguage.DE
             val graph = ensureGraphFor(from)
             val lang = preferences.voiceLanguage.first()
@@ -422,17 +551,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 withContext(Dispatchers.IO) {
+                    // Online routing now honours the same strategy + avoid
+                    // toggles as offline routing (passed as OSRM excludes).
+                    val prof = strategy.toProfile(profile)
                     val legs = mutableListOf<RouteResult>()
                     var failed = false
                     for (i in 0 until allStops.size - 1) {
-                        val leg = OsrmRouter.route(http, allStops[i], allStops[i + 1], mode)
+                        val leg = OsrmRouter.route(
+                            http, allStops[i], allStops[i + 1], mode,
+                            prof.avoidHighways, prof.avoidTolls, prof.avoidFerries,
+                        )
                         if (leg == null) {
                             failed = true
                             break
                         }
                         legs.add(leg)
                     }
-                    if (failed || legs.isEmpty()) emptyList() else listOf(combineLegs(legs))
+                    if (failed || legs.isEmpty()) emptyList()
+                    else if (legs.size == 1 && allStops.size == 2) {
+                        // Offer the server's alternative routes too, like offline.
+                        val alts = OsrmRouter.routeAlternatives(
+                            http, allStops[0], allStops[1], mode,
+                            prof.avoidHighways, prof.avoidTolls, prof.avoidFerries,
+                        )
+                        if (alts.isEmpty()) legs else alts
+                    } else listOf(combineLegs(legs))
                 }
             } else {
                 _routes.value = emptyList()
@@ -462,6 +605,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "Route with ${results.size} option(s) ready${if (usedOnlineRouting) " (calculated online)" else ""}"
                 }
             }
+          } finally {
+            _routingBusy.value = false
+          }
         }
     }
 
@@ -514,7 +660,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val route = _activeRoute.value ?: return
         viewModelScope.launch {
             savedRoutesRepo.save(name.ifBlank { "Route" }, mode, waypoints, route.distanceMeters, route.durationSeconds)
-            _message.value = "Route saved"
+            _message.value = tr("Route gespeichert", "Route saved")
         }
     }
 
@@ -534,6 +680,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         NavigationService.stop(getApplication())
     }
 
+    private var lastWrongWayAt = 0L
+
+    /** Warns when driving against the route direction (optional setting). */
+    private suspend fun checkWrongWay(fix: LocationFix) {
+        if (!preferences.wrongWayWarning.first()) return
+        val route = NavigationController.activeRoute ?: return
+        val speed = fix.speedMps ?: return
+        if (speed < 8.0) return
+        val bearing = fix.bearingDeg ?: return
+        var bestIdx = 0
+        var bestDist = Double.MAX_VALUE
+        route.points.forEachIndexed { idx, p ->
+            val d = p.distanceTo(fix.position)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        if (bestDist > 60.0) return
+        val next = route.points.getOrNull(bestIdx + 1) ?: route.points.getOrNull(bestIdx - 1) ?: return
+        var diff = kotlin.math.abs(bearing - fix.position.bearingTo(next)) % 360.0
+        if (diff > 180.0) diff = 360.0 - diff
+        val now = System.currentTimeMillis()
+        if (diff > 140.0 && now - lastWrongWayAt > 30_000) {
+            lastWrongWayAt = now
+            _message.value = tr("Achtung: Falsche Fahrtrichtung!", "Warning: wrong way!")
+        }
+    }
+
     private suspend fun maybeReroute(fix: LocationFix) {
         val route = NavigationController.activeRoute ?: return
         val state = NavigationController.currentState() ?: return
@@ -543,7 +718,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         lastRerouteAt = now
         val goal = route.points.lastOrNull() ?: return
         val lang = preferences.voiceLanguage.first()
-        val profile = VehicleProfile.forVehicle(vehicleType(NavigationController.mode))
+        val profile = VehicleProfile.forVehicle(
+            vehicleType(NavigationController.mode),
+            preferences.avoidHighways.first(),
+            preferences.avoidTolls.first(),
+            preferences.avoidFerries.first(),
+        )
         val graph = ensureGraphFor(fix.position)
         val replanned = (if (graph != null) {
             withContext(Dispatchers.Default) {
@@ -551,14 +731,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         } else if (onlineRoutingAllowed()) {
             withContext(Dispatchers.IO) {
-                OsrmRouter.route(http, fix.position, goal, NavigationController.mode)
+                OsrmRouter.route(
+                    http, fix.position, goal, NavigationController.mode,
+                    profile.avoidHighways, profile.avoidTolls, profile.avoidFerries,
+                )
             }
         } else {
             null
         }) ?: return
         NavigationController.begin(replanned, NavigationController.mode)
         _activeRoute.value = replanned
-        _message.value = "Route recalculated"
+        _message.value = tr("Route neu berechnet", "Route recalculated")
     }
 
     // ---------- favorites/history ----------
@@ -566,7 +749,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun addFavorite(name: String, point: LatLng, category: String = "place") {
         viewModelScope.launch {
             favoritesRepo.add(name, point, category)
-            _message.value = "Favorite saved"
+            _message.value = tr("Favorit gespeichert", "Favorite saved")
         }
     }
 
@@ -581,14 +764,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearTrips() {
         viewModelScope.launch {
             tripRepo.clearAll()
-            _message.value = "Statistics deleted"
+            _message.value = tr("Statistik gelöscht", "Statistics deleted")
         }
     }
 
     fun deletePersonalData() {
         viewModelScope.launch {
             clearAllPersonalData(db)
-            _message.value = "Personal data deleted"
+            _message.value = tr("Persönliche Daten gelöscht", "Personal data deleted")
         }
     }
 
@@ -597,14 +780,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun applyProfile(profile: NavigationProfile) {
         viewModelScope.launch {
             profileManager.apply(profile)
-            _message.value = "Profile applied: ${profile.name}"
+            _message.value = tr("Profil angewendet: ${profile.name}", "Profile applied: ${profile.name}")
         }
     }
 
     fun saveProfile(name: String) {
         viewModelScope.launch {
             profileManager.save(profileManager.snapshot(name))
-            _message.value = "Profile saved"
+            _message.value = tr("Profil gespeichert", "Profile saved")
         }
     }
 
@@ -618,7 +801,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val checker = UpdateChecker(getApplication(), http)
             runcatchingCheck(checker)
-            _message.value = "Update check finished"
+            _message.value = tr("Update-Prüfung abgeschlossen", "Update check finished")
         }
     }
 
@@ -626,9 +809,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { checker.checkSoftware() }
             .onSuccess { update ->
                 _softwareUpdate.value = update?.let { it.versionName to it.apkUrl }
-                if (update != null) _message.value = "New version ${update.versionName} available"
+                if (update != null) _message.value = tr("Neue Version ${update.versionName} verfügbar", "New version ${update.versionName} available")
             }
-            .onFailure { _message.value = "Update check failed: ${it.message}" }
+            .onFailure { _message.value = "${tr("Update-Prüfung fehlgeschlagen", "Update check failed")}: ${it.message}" }
     }
 
     fun downloadSoftwareUpdate() {
@@ -640,7 +823,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             var ok = false
             OkHttpDownloadClient(http).download(url, apk).collect { progress ->
                 if (progress is DownloadProgress.Done) ok = true
-                if (progress is DownloadProgress.Failed) _message.value = "Update download failed"
+                if (progress is DownloadProgress.Failed) _message.value = tr("Update-Download fehlgeschlagen", "Update download failed")
             }
             if (ok) {
                 getApplication<Application>().getSharedPreferences(UpdateKit.PREFS_NAME, Context.MODE_PRIVATE)
@@ -649,7 +832,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     .putString(UpdateKit.KEY_APK_VERSION, target.first)
                     .apply()
                 refreshPendingApk()
-                _message.value = "Update downloaded and verified — tap Install"
+                _message.value = tr("Update heruntergeladen und geprüft — tippe auf Installieren", "Update downloaded and verified — tap Install")
             }
         }
     }
@@ -677,19 +860,138 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             getApplication<Application>().startActivity(intent)
-        }.onFailure { _message.value = "Could not open installer: ${it.message}" }
+        }.onFailure { _message.value = "${tr("Installer konnte nicht geöffnet werden", "Could not open installer")}: ${it.message}" }
     }
 
     fun sendReport(lat: Double, lon: Double, text: String) {
         viewModelScope.launch {
             val result = OsmNotesReporter(http).fileReport(lat, lon, text)
             _message.value = when (result) {
-                is OsmNotesReporter.Result.Sent -> "Report sent (OSM note #${result.noteId})"
+                is OsmNotesReporter.Result.Sent -> tr("Meldung gesendet (OSM-Notiz #${result.noteId})", "Report sent (OSM note #${result.noteId})")
                 is OsmNotesReporter.Result.Rejected -> result.reason
-                is OsmNotesReporter.Result.Failed -> "Report failed: ${result.message}"
+                is OsmNotesReporter.Result.Failed -> "${tr("Meldung fehlgeschlagen", "Report failed")}: ${result.message}"
             }
         }
     }
 
     fun openWebStyle(): String = MapStyles.ONLINE_STYLE_URL
+
+    fun resetDefaults() {
+        viewModelScope.launch {
+            preferences.resetAll()
+            _message.value = tr("Einstellungen zurückgesetzt", "Settings reset to defaults")
+        }
+    }
+
+    // ---------- backup & restore (favorites, routes, profiles, fuel log) ----------
+
+    suspend fun buildBackupJson(): String {
+        val root = JSONObject()
+            .put("app", "MidoNav")
+            .put("version", 1)
+            .put("exportedAt", System.currentTimeMillis())
+        val favs = JSONArray()
+        favorites.value.forEach { fav ->
+            favs.put(
+                JSONObject()
+                    .put("name", fav.name).put("lat", fav.lat).put("lon", fav.lon)
+                    .put("category", fav.category).put("note", fav.note),
+            )
+        }
+        root.put("favorites", favs)
+        val routes = JSONArray()
+        savedRoutes.value.forEach { r ->
+            routes.put(
+                JSONObject()
+                    .put("name", r.name).put("mode", r.mode).put("waypoints", r.waypoints)
+                    .put("distanceMeters", r.distanceMeters).put("durationSeconds", r.durationSeconds),
+            )
+        }
+        root.put("savedRoutes", routes)
+        val profiles = JSONArray()
+        profileManager.profiles.first().forEach { p ->
+            profiles.put(
+                JSONObject()
+                    .put("id", p.id).put("name", p.name).put("mode", p.mode)
+                    .put("avoidTolls", p.avoidTolls).put("avoidHighways", p.avoidHighways)
+                    .put("avoidFerries", p.avoidFerries).put("voiceEnabled", p.voiceEnabled)
+                    .put("voiceLanguage", p.voiceLanguage).put("uiLanguage", p.uiLanguage)
+                    .put("mapStyle", p.mapStyle).put("nightMode", p.nightMode)
+                    .put("downloadOnMobile", p.downloadOnMobile)
+                    .put("fuelType", p.fuelType).put("rangeKm", p.rangeKm)
+                    .put("emissionClass", p.emissionClass).put("firstRegistration", p.firstRegistration)
+                    .put("maxSpeedKmh", p.maxSpeedKmh),
+            )
+        }
+        root.put("profiles", profiles)
+        root.put("fuelEntries", FuelLogStore.loadRaw(getApplication()))
+        return root.toString(2)
+    }
+
+    /** Restores a backup created by [buildBackupJson]; returns a user message. */
+    suspend fun importBackupJson(text: String): String {
+        return try {
+            val root = JSONObject(text)
+            var favCount = 0
+            root.optJSONArray("favorites")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    favoritesRepo.add(
+                        o.optString("name").ifBlank { "Favorit" },
+                        LatLng(o.optDouble("lat"), o.optDouble("lon")),
+                        o.optString("category", "place"),
+                        o.optString("note", ""),
+                    )
+                    favCount++
+                }
+            }
+            var routeCount = 0
+            root.optJSONArray("savedRoutes")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    savedRoutesRepo.save(
+                        o.optString("name").ifBlank { "Route" },
+                        o.optString("mode", "car"),
+                        SavedRoutesRepository.decodeWaypoints(o.optString("waypoints")),
+                        o.optDouble("distanceMeters"),
+                        o.optDouble("durationSeconds"),
+                    )
+                    routeCount++
+                }
+            }
+            root.optJSONArray("profiles")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    profileManager.save(
+                        NavigationProfile(
+                            id = o.optString("id").ifBlank { "profile-${System.currentTimeMillis()}-$i" },
+                            name = o.optString("name").ifBlank { "Profil" },
+                            mode = o.optString("mode", "car"),
+                            avoidTolls = o.optBoolean("avoidTolls"),
+                            avoidHighways = o.optBoolean("avoidHighways"),
+                            avoidFerries = o.optBoolean("avoidFerries"),
+                            voiceEnabled = o.optBoolean("voiceEnabled", true),
+                            voiceLanguage = o.optString("voiceLanguage", "en"),
+                            uiLanguage = o.optString("uiLanguage", "en"),
+                            mapStyle = o.optString("mapStyle", "default"),
+                            nightMode = o.optString("nightMode", "auto"),
+                            downloadOnMobile = o.optBoolean("downloadOnMobile"),
+                            fuelType = o.optString("fuelType", "Benzin"),
+                            rangeKm = o.optInt("rangeKm"),
+                            emissionClass = o.optString("emissionClass", ""),
+                            firstRegistration = o.optInt("firstRegistration"),
+                            maxSpeedKmh = o.optInt("maxSpeedKmh"),
+                        ),
+                    )
+                }
+            }
+            root.optJSONArray("fuelEntries")?.let { FuelLogStore.saveRaw(getApplication(), it) }
+            tr(
+                "$favCount Favoriten und $routeCount Routen wiederhergestellt",
+                "$favCount favorites and $routeCount routes restored",
+            )
+        } catch (e: Exception) {
+            tr("Import fehlgeschlagen: ${e.message}", "Import failed: ${e.message}")
+        }
+    }
 }

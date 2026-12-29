@@ -32,12 +32,42 @@ object OsrmRouter {
     }
 
     /** Blocking call — invoke from an IO dispatcher. Null on any failure. */
-    fun route(http: OkHttpClient, from: LatLng, to: LatLng, mode: String): RouteResult? {
+    fun route(
+        http: OkHttpClient,
+        from: LatLng,
+        to: LatLng,
+        mode: String,
+        avoidHighways: Boolean = false,
+        avoidTolls: Boolean = false,
+        avoidFerries: Boolean = false,
+    ): RouteResult? = routeAlternatives(
+        http, from, to, mode, avoidHighways, avoidTolls, avoidFerries, alternatives = false,
+    ).firstOrNull()
+
+    /** Blocking call — all distinct routes the server offers (usually 1..3). */
+    fun routeAlternatives(
+        http: OkHttpClient,
+        from: LatLng,
+        to: LatLng,
+        mode: String,
+        avoidHighways: Boolean = false,
+        avoidTolls: Boolean = false,
+        avoidFerries: Boolean = false,
+        alternatives: Boolean = true,
+    ): List<RouteResult> {
         val coords = String.format(
             Locale.US, "%f,%f;%f,%f",
             from.longitude, from.latitude, to.longitude, to.latitude,
         )
-        val url = "${baseUrl(mode)}/$coords?overview=full&geometries=geojson&steps=true"
+        val exclude = listOfNotNull(
+            if (avoidHighways) "motorway" else null,
+            if (avoidTolls) "toll" else null,
+            if (avoidFerries) "ferry" else null,
+        ).joinToString(",")
+        val query = StringBuilder("overview=full&geometries=geojson&steps=true")
+        if (alternatives) query.append("&alternatives=3")
+        if (exclude.isNotBlank()) query.append("&exclude=$exclude")
+        val url = "${baseUrl(mode)}/$coords?$query"
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "MidoNav/1.0 (Android)")
@@ -45,18 +75,23 @@ object OsrmRouter {
         return try {
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                val body = response.body?.string() ?: return null
-                parse(JSONObject(body))
+                val body = response.body?.string() ?: return emptyList()
+                parseAll(JSONObject(body))
             }
         } catch (e: Exception) {
-            null
+            emptyList()
         }
     }
 
-    private fun parse(root: JSONObject): RouteResult? {
-        if (root.optString("code") != "Ok") return null
-        val routes = root.optJSONArray("routes") ?: return null
-        val route = routes.optJSONObject(0) ?: return null
+    private fun parseAll(root: JSONObject): List<RouteResult> {
+        if (root.optString("code") != "Ok") return emptyList()
+        val routes = root.optJSONArray("routes") ?: return emptyList()
+        return (0 until routes.length()).mapNotNull { i ->
+            routes.optJSONObject(i)?.let { parseRoute(it) }
+        }
+    }
+
+    private fun parseRoute(route: JSONObject): RouteResult? {
         val geometry = route.optJSONObject("geometry") ?: return null
         val coords = geometry.optJSONArray("coordinates") ?: return null
         if (coords.length() < 2) return null

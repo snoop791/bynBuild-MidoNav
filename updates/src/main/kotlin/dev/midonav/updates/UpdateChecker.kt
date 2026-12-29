@@ -110,10 +110,10 @@ class UpdateChecker(
 
     companion object {
         /** Direct-APK channel: this project's GitHub Releases. */
-        const val RELEASE_API_URL = "https://api.github.com/repos/midonav/midonav/releases/latest"
+        const val RELEASE_API_URL = "https://api.github.com/repos/snoop791/bynBuild-MidoNav/releases/latest"
 
         /** Publisher-filled catalog living next to the region packs. */
         const val CATALOG_URL =
-            "https://github.com/midonav/midonav-maps/releases/download/catalog/catalog.json"
+            "https://github.com/snoop791/bynBuild-MidoNav/releases/download/catalog/catalog.json"
     }
 }

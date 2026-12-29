@@ -34,6 +34,19 @@ data class Place(
             street?.let { if (houseNumber != null) "$it $houseNumber" else it },
             listOfNotNull(postcode, city).joinToString(" ").ifBlank { null },
         ).joinToString(", ")
+
+    /**
+     * Full label for destination displays: keeps house number and city that
+     * online geocoders (Photon) carry outside [name] (which is often just the
+     * street name) without duplicating the street when the address repeats it.
+     */
+    val fullLabel: String
+        get() = when {
+            displayAddress.isBlank() -> name
+            name.isBlank() -> displayAddress
+            displayAddress.startsWith(name) -> displayAddress
+            else -> "$name — $displayAddress"
+        }
 }
 
 /** Category ids used by the offline index and the search UI chips. */
