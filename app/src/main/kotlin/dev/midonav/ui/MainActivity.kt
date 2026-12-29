@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { /* result only affects whether fixes arrive; UI degrades gracefully */ }
+    ) { /* granted (or not): re-request GPS updates so fixes start flowing */ viewModel.restartLocation() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,6 +77,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             AppRoot(viewModel)
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Returning from the permission dialog or system location settings:
+        // re-register GPS so fixes arrive without an app restart.
+        viewModel.restartLocation()
     }
 
     private fun requestRuntimePermissions() {

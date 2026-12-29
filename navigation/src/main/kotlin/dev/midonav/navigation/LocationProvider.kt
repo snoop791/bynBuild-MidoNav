@@ -45,8 +45,13 @@ class GpsLocationProvider(context: Context) {
                 trySend(location.toFix())
             }
         }
+        // Request both providers unconditionally: pre-filtering by
+        // isProviderEnabled meant that if GPS was off (or permission not yet
+        // granted) at collection start, no listener was ever registered and
+        // the flow stayed silent forever — even after the user enabled GPS
+        // or granted permission. The system simply delivers fixes once the
+        // provider is on and permission exists.
         val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
-            .filter { runCatching { locationManager.isProviderEnabled(it) }.getOrDefault(true) }
         for (provider in providers) {
             runCatching {
                 locationManager.requestLocationUpdates(

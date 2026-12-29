@@ -29,6 +29,7 @@ import dev.midonav.routing.model.RoadGraph
 import dev.midonav.routing.model.RouteStrategy
 import dev.midonav.routing.model.VehicleProfile
 import dev.midonav.routing.model.VehicleType
+import dev.midonav.search.NominatimFactory
 import dev.midonav.search.OfflinePlaceIndex
 import dev.midonav.search.PhotonFactory
 import dev.midonav.search.Place
@@ -169,15 +170,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var lastRerouteAt: Long = 0L
 
+    private var locationJob: Job? = null
+
     init {
-        viewModelScope.launch {
+        restartLocation()
+        refreshPendingApk()
+    }
+
+    /**
+     * (Re)starts GPS collection. Called on init, when the permission dialog
+     * returns, and on every resume — a flow started before permission was
+     * granted (or while GPS was off) registers no listener and would
+     * otherwise stay silent forever, leaving the UI stuck on "searching".
+     */
+    fun restartLocation() {
+        locationJob?.cancel()
+        loadLastKnownLocation()
+        locationJob = viewModelScope.launch {
             locationProvider.flow().collect { fix ->
                 _location.value = fix
                 maybeReroute(fix)
             }
         }
-        loadLastKnownLocation()
-        refreshPendingApk()
     }
 
     private fun loadLastKnownLocation() {
@@ -316,7 +330,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val index = ensurePlaceIndex()
                 val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
-                val service = SearchService({ index }, photon)
+                val nominatim = runCatching { NominatimFactory.create(http) }.getOrNull()
+                val service = SearchService({ index }, photon, nominatim)
                 val near = _location.value?.position
                 // Online suggestions are tiny requests: allow them on any
                 // connection (not just Wi-Fi) when online search is enabled.
@@ -366,13 +381,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val near = _location.value?.position
             val index = ensurePlaceIndex()
             val photon = runCatching { PhotonFactory.create(http) }.getOrNull()
+            val nominatim = runCatching { NominatimFactory.create(http) }.getOrNull()
             val lang = preferences.uiLanguage.first().code
             val onlineEnabled = preferences.onlineSearch.first() && isOnline()
             _searchResults.value = if (index != null) {
-                SearchService({ index }, photon)
+                SearchService({ index }, photon, nominatim)
                     .search("", near, category, null, onlineEnabled, lang)
             } else {
-                SearchService({ null }, photon)
+                SearchService({ null }, photon, nominatim)
                     .search(categoryKeyword(category), near, null, null, onlineEnabled, lang)
             }
             } catch (e: CancellationException) {

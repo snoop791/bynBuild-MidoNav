@@ -130,6 +130,9 @@ fun SearchScreen(
     val history by vm.history.collectAsState()
     val installed by vm.installedRegions.collectAsState()
     val location by vm.location.collectAsState()
+    val hasOfflinePlaces = remember(installed) {
+        vm.regionManager.installedMetas().any { vm.regionManager.placesFile(it.regionId) != null }
+    }
 
     LaunchedEffect(nonce) {
         if (initialCategory != null) category = initialCategory
@@ -156,10 +159,15 @@ fun SearchScreen(
         Spacer(Modifier.size(6.dp))
         Text(
             when {
-                installed.isNotEmpty() -> l(
+                installed.isNotEmpty() && hasOfflinePlaces -> l(
                     lang,
                     "${installed.size} Offline-Region(en) verfügbar — Suche funktioniert auch ohne Netz.",
                     "${installed.size} offline region(s) available — search also works offline.",
+                )
+                installed.isNotEmpty() -> l(
+                    lang,
+                    "Karte offline geladen — Suche und Routing laufen online (für volle Offline-Suche Umgebung laden).",
+                    "Map downloaded for offline view — search and routing use online services (download surroundings for full offline search).",
                 )
                 location != null -> l(lang, "Online-Suche in deiner Nähe aktiv.", "Online search near you is active.")
                 else -> l(lang, "Warte auf GPS-Position …", "Waiting for GPS position …")

@@ -189,12 +189,11 @@ fun MapScreen(
                     true
                 }
             }
-            val tiles = vm.regionManager.installedMetas()
-                .minByOrNull { it.area }
-                ?.let { vm.regionManager.tilesFile(it.regionId) }
+            val meta = vm.regionManager.installedMetas().minByOrNull { it.area }
+            val tiles = meta?.let { vm.regionManager.tilesFile(it.regionId) }
             if (tiles != null) {
                 val template = "mbtiles://${tiles.absolutePath}/{z}/{x}/{y}"
-                map.setStyle(MapStyles.packStyle(template, dark)) { style ->
+                map.setStyle(MapStyles.packStyle(template, dark, meta?.maxZoom ?: 14)) { style ->
                     styleRef = style
                     applyRouteToStyle(style, activeRoute)
                     applyLocationToStyle(style, location)
