@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Restaurant
 import androidx.compose.material.icons.filled.Search
@@ -85,6 +86,17 @@ import dev.midonav.core.model.LatLng
 import dev.midonav.offline.RegionCatalogEntry
 import dev.midonav.routing.model.RouteStrategy
 import dev.midonav.search.PlaceCategory
+import dev.midonav.search.SearchHit
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Work
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material3.HorizontalDivider
+import android.speech.RecognizerIntent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -122,6 +134,8 @@ fun SearchScreen(
     initialCategory: String? = null,
     nonce: Int = 0,
     onOpenRoute: () -> Unit = {},
+    onBack: () -> Unit = {},
+    onOpenFavorites: () -> Unit = {},
 ) {
     val lang by vm.preferences.uiLanguage.collectAsState(initial = AppLanguage.EN)
     var query by remember { mutableStateOf("") }
@@ -139,6 +153,35 @@ fun SearchScreen(
     }
 
     val searchBusy by vm.searchBusy.collectAsState()
+    val homePlace by vm.homePlace.collectAsState()
+    val workPlace by vm.workPlace.collectAsState()
+
+    fun onHitChosen(hit: SearchHit) {
+        val pending = vm.pendingHomeWork.value
+        if (pending != null) {
+            vm.saveHomeWork(pending, hit.place.position, hit.place.fullLabel)
+        } else {
+            vm.setRouteDestination(hit.place.position, hit.place.fullLabel)
+            onOpenRoute()
+        }
+    }
+
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val text = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!text.isNullOrBlank()) {
+            query = text
+            vm.search(text, category)
+        }
+    }
+    fun startVoiceSearch() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PROMPT, l(lang, "Ziel eingeben …", "Enter destination …"))
+        }
+        runCatching { voiceLauncher.launch(intent) }
+            .onFailure { vm.showMessage(l(lang, "Spracheingabe nicht verfügbar", "Voice input not available")) }
+    }
 
     // Live suggestions while typing (debounced); also works online on mobile data.
     LaunchedEffect(query, category) {
@@ -155,8 +198,7 @@ fun SearchScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 16.dp),
     ) {
-        Text(l(lang, "Suchen", "Search"), style = MaterialTheme.typography.headlineMedium)
-        Spacer(Modifier.size(6.dp))
+        Spacer(Modifier.size(2.dp))
         Text(
             when {
                 installed.isNotEmpty() && hasOfflinePlaces -> l(
@@ -178,6 +220,9 @@ fun SearchScreen(
 
         Spacer(Modifier.size(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+            }
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -202,6 +247,9 @@ fun SearchScreen(
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                 ),
             )
+            IconButton(onClick = { startVoiceSearch() }) {
+                Icon(Icons.Filled.Mic, contentDescription = l(lang, "Spracheingabe", "Voice input"))
+            }
             Button(
                 onClick = { vm.search(query, category) },
                 shape = RoundedCornerShape(28.dp),
@@ -211,38 +259,74 @@ fun SearchScreen(
             }
         }
 
-        // Category chips with icons
-        Spacer(Modifier.size(14.dp))
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            FilterChip(
+        // Category quick tiles + home/work shortcuts
+        Spacer(Modifier.size(12.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SearchSquareTile(
+                Icons.Filled.Favorite, l(lang, "Favoriten", "Favorites"), Modifier.weight(1f),
+            ) { onOpenFavorites() }
+            SearchSquareTile(
+                Icons.Filled.LocalParking, l(lang, "Parken", "Parking"), Modifier.weight(1f),
+                selected = category == PlaceCategory.PARKING,
+            ) {
+                category = PlaceCategory.PARKING
+                vm.searchNearbyCategory(PlaceCategory.PARKING)
+            }
+            SearchSquareTile(
+                Icons.Filled.LocalGasStation, l(lang, "Tanken", "Fuel"), Modifier.weight(1f),
+                selected = category == PlaceCategory.FUEL,
+            ) {
+                category = PlaceCategory.FUEL
+                vm.searchNearbyCategory(PlaceCategory.FUEL)
+            }
+            SearchSquareTile(
+                Icons.Filled.EvStation, l(lang, "Laden", "Charging"), Modifier.weight(1f),
+                selected = category == PlaceCategory.CHARGING,
+            ) {
+                category = PlaceCategory.CHARGING
+                vm.searchNearbyCategory(PlaceCategory.CHARGING)
+            }
+            SearchSquareTile(
+                Icons.Filled.Apps, l(lang, "Alle", "All"), Modifier.weight(1f),
                 selected = category == null,
-                onClick = { category = null },
-                label = { Text(l(lang, "Alle", "All")) },
-                shape = RoundedCornerShape(20.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                ),
-            )
-            for (c in PlaceCategory.all) {
-                val selected = category == c
-                FilterChip(
-                    selected = selected,
-                    onClick = {
-                        category = c
-                        vm.searchNearbyCategory(c)
-                    },
-                    label = { Text(categoryLabel(lang, c)) },
-                    leadingIcon = {
-                        Icon(categoryIcon(c), contentDescription = null, Modifier.size(16.dp))
-                    },
-                    shape = RoundedCornerShape(20.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                    ),
-                )
+            ) { category = null }
+        }
+
+        Spacer(Modifier.size(14.dp))
+        HomeWorkRow(
+            icon = Icons.Filled.Home,
+            title = homePlace?.second?.takeIf { it.isNotBlank() }
+                ?: l(lang, "Heimatadresse festlegen", "Set home address"),
+            subtitle = if (homePlace != null) {
+                l(lang, "Route nach Hause", "Route home")
+            } else {
+                l(lang, "Schnellste Route abrufen", "Get the fastest route")
+            },
+        ) {
+            val home = homePlace
+            if (home != null) {
+                vm.setRouteDestination(home.first, home.second.ifBlank { l(lang, "Zuhause", "Home") })
+                onOpenRoute()
+            } else {
+                vm.setPendingHomeWork("home")
+            }
+        }
+        HomeWorkRow(
+            icon = Icons.Filled.Work,
+            title = workPlace?.second?.takeIf { it.isNotBlank() }
+                ?: l(lang, "Firmenadresse festlegen", "Set work address"),
+            subtitle = if (workPlace != null) {
+                l(lang, "Route zur Arbeit", "Route to work")
+            } else {
+                l(lang, "Täglich entspannt pendeln", "Commute relaxed every day")
+            },
+        ) {
+            val work = workPlace
+            if (work != null) {
+                vm.setRouteDestination(work.first, work.second.ifBlank { l(lang, "Arbeit", "Work") })
+                onOpenRoute()
+            } else {
+                vm.setPendingHomeWork("work")
             }
         }
 
@@ -308,15 +392,49 @@ fun SearchScreen(
             }
         }
 
+        if (results.isEmpty() && query.isBlank() && history.isEmpty() && !searchBusy) {
+            Spacer(Modifier.size(18.dp))
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        Icons.Filled.Info, contentDescription = null,
+                        Modifier.size(44.dp),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        l(lang, "Erkundung beginnen", "Start exploring"),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    Text(
+                        l(
+                            lang,
+                            "Deine letzten Suchanfragen werden hier angezeigt, damit du leicht darauf zugreifen kannst.",
+                            "Your recent searches will appear here so you can reach them easily.",
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                }
+            }
+        }
+
         for (hit in results) {
             Card(
                 Modifier
                     .fillMaxWidth()
                     .padding(top = 10.dp)
-                    .clickable {
-                        vm.setRouteDestination(hit.place.position, hit.place.fullLabel)
-                        onOpenRoute()
-                    },
+                    .clickable { onHitChosen(hit) },
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
@@ -355,10 +473,7 @@ fun SearchScreen(
                     }) {
                         Icon(Icons.Filled.Favorite, contentDescription = l(lang, "Favorit speichern", "Save favorite"))
                     }
-                    IconButton(onClick = {
-                        vm.setRouteDestination(hit.place.position, hit.place.fullLabel)
-                        onOpenRoute()
-                    }) {
+                    IconButton(onClick = { onHitChosen(hit) }) {
                         Icon(
                             Icons.Filled.Directions, contentDescription = l(lang, "Route dorthin", "Route here"),
                             tint = MaterialTheme.colorScheme.primary,
@@ -369,6 +484,60 @@ fun SearchScreen(
         }
         Spacer(Modifier.size(24.dp))
     }
+}
+
+@Composable
+private fun SearchSquareTile(
+    icon: ImageVector,
+    label: String,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier.clickable(onClick = onClick).padding(4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(20.dp))
+                .background(
+                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon, contentDescription = null, modifier = Modifier.size(30.dp),
+                tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        Spacer(Modifier.size(6.dp))
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun HomeWorkRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(30.dp))
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
 }
 
 private fun categoryIcon(category: String): ImageVector = when (category) {
@@ -960,10 +1129,11 @@ private fun strategyLabel(lang: AppLanguage, s: RouteStrategy): String = l(
 // -------------------------------------------------------------- Offline maps
 
 @Composable
-fun OfflineScreen(vm: AppViewModel) {
+fun OfflineScreen(vm: AppViewModel, onBack: (() -> Unit)? = null) {
     val lang by vm.preferences.uiLanguage.collectAsState(initial = AppLanguage.EN)
     var filter by remember { mutableStateOf("") }
-    var germanyOnly by remember { mutableStateOf(false) }
+    var showFilter by remember { mutableStateOf(false) }
+    var continent by remember { mutableStateOf<String?>(null) }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
     val installed by vm.installedRegions.collectAsState()
     val downloads by vm.tileDownloads.collectAsState()
@@ -977,62 +1147,85 @@ fun OfflineScreen(vm: AppViewModel) {
     val usedFraction = if (totalBytes > 0) usedBytes.toFloat() / totalBytes else 0f
 
     val entries = vm.catalog().filter {
-        (!germanyOnly || it.country == "Deutschland") &&
+        (continent == null || it.continent == continent) &&
             (filter.isBlank() || it.name.contains(filter, true) || it.country.contains(filter, true))
     }
 
+    Column(Modifier.fillMaxSize()) {
     Column(
         Modifier
+            .weight(1f)
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+            .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
-        Text(l(lang, "Offline-Karten", "Offline maps"), style = MaterialTheme.typography.headlineMedium)
-        Spacer(Modifier.size(6.dp))
-        Text(
-            l(
-                lang,
-                "Kartenkacheln werden direkt aufs Handy geladen und als Offline-Karte gespeichert (OpenStreetMap, ODbL). Du kannst einen Download jederzeit abbrechen und später fortsetzen.",
-                "Map tiles are downloaded straight to your phone and stored as an offline map (OpenStreetMap, ODbL). You can pause any download and resume later.",
-            ),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        // Storage summary
-        Spacer(Modifier.size(16.dp))
-        Card(
-            shape = RoundedCornerShape(26.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        ) {
-            Column(Modifier.padding(18.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Storage, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        l(lang, "Speicherplatz", "Storage"),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
                 }
-                Spacer(Modifier.size(10.dp))
-                LinearProgressIndicator(
-                    progress = { usedFraction },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f),
-                )
-                Spacer(Modifier.size(8.dp))
-                Text(
-                    l(
-                        lang,
-                        "${formatBytes(usedBytes)} belegt · ${formatBytes(freeBytes)} frei",
-                        "${formatBytes(usedBytes)} used · ${formatBytes(freeBytes)} free",
-                    ),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
             }
+            Text(
+                l(lang, "Offline-Karten hinzufügen", "Add offline maps"),
+                style = MaterialTheme.typography.titleLarge,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = { showFilter = !showFilter }) {
+                Icon(Icons.Filled.Search, contentDescription = l(lang, "Suchen", "Search"))
+            }
+        }
+
+        Spacer(Modifier.size(12.dp))
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val continents = listOf<String?>(null) + vm.catalog().map { it.continent }.distinct()
+            continents.forEach { cont ->
+                val selected = continent == cont
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.clickable { continent = cont }.padding(4.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(92.dp)
+                            .clip(RoundedCornerShape(26.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Filled.Public, contentDescription = null,
+                            Modifier.size(52.dp),
+                            tint = if (selected) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.size(6.dp))
+                    Text(cont ?: l(lang, "Alle", "All"), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+
+        if (showFilter) {
+            Spacer(Modifier.size(12.dp))
+            OutlinedTextField(
+                value = filter,
+                onValueChange = { filter = it },
+                placeholder = { Text(l(lang, "Region oder Land suchen …", "Search region or country …")) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                shape = RoundedCornerShape(28.dp),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
         }
 
         // Current surroundings (fastest win: the area around the user)
@@ -1071,40 +1264,39 @@ fun OfflineScreen(vm: AppViewModel) {
         Spacer(Modifier.size(20.dp))
         Text(l(lang, "Regionen", "Regions"), style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.size(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = filter,
-                onValueChange = { filter = it },
-                placeholder = { Text(l(lang, "Region oder Land suchen …", "Search region or country …")) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                shape = RoundedCornerShape(28.dp),
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-                colors = OutlinedTextFieldDefaults.colors(
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                ),
-            )
-            FilterChip(
-                selected = germanyOnly,
-                onClick = { germanyOnly = !germanyOnly },
-                label = { Text("DE") },
-                shape = RoundedCornerShape(20.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                ),
+        // (Filterfeld oben über das Lupen-Symbol)
+
+        if (entries.isEmpty()) {
+            Spacer(Modifier.size(16.dp))
+            Text(
+                l(lang, "Keine Regionen gefunden — Filter zurücksetzen?", "No regions found — reset the filter?"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-
-        for (entry in entries) {
-            RegionCard(
-                vm = vm,
-                entry = entry,
-                installedMeta = remember(entry.id, installedIds) { vm.installedMeta(entry.id) },
-                installed = installedIds.contains(entry.id),
-                download = downloads[entry.id],
-                onDeleteRequest = { confirmDeleteId = entry.id },
-            )
+        for ((country, countryEntries) in entries.groupBy { it.country }) {
+            Spacer(Modifier.size(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(40.dp).clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(countryCode(country), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(country, style = MaterialTheme.typography.titleMedium)
+            }
+            for (entry in countryEntries) {
+                RegionCard(
+                    vm = vm,
+                    entry = entry,
+                    installedMeta = remember(entry.id, installedIds) { vm.installedMeta(entry.id) },
+                    installed = installedIds.contains(entry.id),
+                    download = downloads[entry.id],
+                    onDeleteRequest = { confirmDeleteId = entry.id },
+                )
+            }
         }
         Spacer(Modifier.size(10.dp))
         Text(
@@ -1113,6 +1305,27 @@ fun OfflineScreen(vm: AppViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.size(20.dp))
+    }
+
+    Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                "${formatBytes(freeBytes)} ${l(lang, "freier Speicherplatz", "free space")} · ${formatBytes(usedBytes)} ${l(lang, "belegt", "used")}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(6.dp))
+            LinearProgressIndicator(
+                progress = { usedFraction },
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            )
+        }
+    }
     }
 
     confirmDeleteId?.let { id ->
@@ -1141,6 +1354,37 @@ fun OfflineScreen(vm: AppViewModel) {
             },
         )
     }
+}
+
+private fun countryCode(country: String): String = when (country) {
+    "Deutschland" -> "DE"
+    "Österreich" -> "AT"
+    "Schweiz" -> "CH"
+    "Niederlande" -> "NL"
+    "Frankreich" -> "FR"
+    "Polen" -> "PL"
+    "United Kingdom" -> "GB"
+    "Belgien" -> "BE"
+    "Luxemburg" -> "LU"
+    "Dänemark" -> "DK"
+    "Irland" -> "IE"
+    "Italien" -> "IT"
+    "Spanien" -> "ES"
+    "Portugal" -> "PT"
+    "Tschechien" -> "CZ"
+    "Slowakei" -> "SK"
+    "Slowenien" -> "SI"
+    "Ungarn" -> "HU"
+    "Kroatien" -> "HR"
+    "Rumänien" -> "RO"
+    "Bulgarien" -> "BG"
+    "Serbien" -> "RS"
+    "Griechenland" -> "GR"
+    "Schweden" -> "SE"
+    "Norwegen" -> "NO"
+    "Finnland" -> "FI"
+    "Ukraine" -> "UA"
+    else -> country.take(2).uppercase()
 }
 
 private fun zoomOptionsFor(vm: AppViewModel, entry: RegionCatalogEntry): List<Int> {

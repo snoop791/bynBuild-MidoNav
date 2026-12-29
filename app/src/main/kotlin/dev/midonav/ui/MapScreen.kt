@@ -1,8 +1,10 @@
 package dev.midonav.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +29,11 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EvStation
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Work
 import androidx.compose.material.icons.filled.Hotel
 import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.LocalGasStation
@@ -60,7 +67,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -112,12 +121,14 @@ private const val LOCATION_SOURCE = "midonav-location"
  * navigating. Uses a downloaded offline region when available, otherwise
  * the keyless online OpenFreeMap style.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MapScreen(
     vm: AppViewModel,
     onOpenSearch: (String?) -> Unit = {},
     onOpenRoute: () -> Unit = {},
     onOpenOffline: () -> Unit = {},
+    onOpenMenu: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val location by vm.location.collectAsState()
@@ -134,6 +145,7 @@ fun MapScreen(
     var recenterTick by remember { mutableIntStateOf(0) }
     var listenersAttached by remember { mutableStateOf(false) }
     val routeDestination by vm.routeDestination.collectAsState()
+    val scope = rememberCoroutineScope()
     var threeD by remember { mutableStateOf(false) }
     var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
     var styleRef by remember { mutableStateOf<Style?>(null) }
@@ -273,8 +285,14 @@ fun MapScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
             Card(
                 onClick = { onOpenSearch(null) },
+                modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(28.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
@@ -299,6 +317,17 @@ fun MapScreen(
                         Text("M", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 6.dp,
+                modifier = Modifier.clickable { onOpenMenu() },
+            ) {
+                Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.Menu, contentDescription = null, modifier = Modifier.size(30.dp))
+                }
+            }
             }
 
             Row(
@@ -327,6 +356,41 @@ fun MapScreen(
                 }
             }
 
+            val favBarEnabled = remember {
+                context.getSharedPreferences("midonav_ui", android.content.Context.MODE_PRIVATE)
+                    .getBoolean("fav_bar", true)
+            }
+            val favorites by vm.favorites.collectAsState()
+            if (favBarEnabled && favorites.isNotEmpty()) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    favorites.take(6).forEach { fav ->
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier.clickable {
+                                vm.setRouteDestination(
+                                    dev.midonav.core.model.LatLng(fav.lat, fav.lon), fav.name,
+                                )
+                                onOpenRoute()
+                            },
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Favorite, contentDescription = null,
+                                    Modifier.size(16.dp), tint = Color(0xFFE5487E),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(fav.name, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+                }
+            }
+
             if (installed.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -347,6 +411,31 @@ fun MapScreen(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
+                    }
+                }
+            }
+        }
+
+        // ----- left: layers + compass -----
+        Column(
+            Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 12.dp, bottom = 190.dp)
+                .shadow(4.dp, RoundedCornerShape(24.dp)),
+        ) {
+            Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+                Column {
+                    IconButton(onClick = {
+                        scope.launch { vm.preferences.setNightMode(if (dark) "day" else "night") }
+                    }) {
+                        Icon(Icons.Filled.Layers, contentDescription = l(uiLanguage, "Kartenstil Tag/Nacht", "Map style day/night"))
+                    }
+                    IconButton(onClick = {
+                        follow = true
+                        followCentered = false
+                        recenterTick++
+                    }) {
+                        Icon(Icons.Filled.Navigation, contentDescription = l(uiLanguage, "Position bestimmen", "Center on my position"))
                     }
                 }
             }
@@ -418,6 +507,46 @@ fun MapScreen(
                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
+
+            val homePlace by vm.homePlace.collectAsState()
+            val workPlace by vm.workPlace.collectAsState()
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                HomeWorkPill(
+                    icon = Icons.Filled.Home,
+                    label = homePlace?.second?.takeIf { it.isNotBlank() }
+                        ?: l(uiLanguage, "Nach Hause", "Home"),
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        val home = homePlace
+                        if (home != null) {
+                            vm.setRouteDestination(home.first, home.second.ifBlank { "Zuhause" })
+                            onOpenRoute()
+                        } else {
+                            vm.setPendingHomeWork("home")
+                            onOpenSearch(null)
+                        }
+                    },
+                    onLongClick = { vm.clearHomeWork("home") },
+                )
+                HomeWorkPill(
+                    icon = Icons.Filled.Work,
+                    label = workPlace?.second?.takeIf { it.isNotBlank() }
+                        ?: l(uiLanguage, "Zur Arbeit", "Work"),
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        val work = workPlace
+                        if (work != null) {
+                            vm.setRouteDestination(work.first, work.second.ifBlank { "Arbeit" })
+                            onOpenRoute()
+                        } else {
+                            vm.setPendingHomeWork("work")
+                            onOpenSearch(null)
+                        }
+                    },
+                    onLongClick = { vm.clearHomeWork("work") },
+                )
+            }
+            Spacer(Modifier.size(2.dp))
 
             val instruction = navState?.nextInstruction
             if (instruction != null) {
@@ -600,6 +729,33 @@ fun MapScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HomeWorkPill(
+    icon: ImageVector,
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 6.dp,
+        modifier = modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        }
+    }
+}
+
 private data class CategoryChip(val category: String, val icon: ImageVector, val label: String)
 
 private fun categoryChips(lang: AppLanguage): List<CategoryChip> = listOf(
@@ -661,7 +817,7 @@ private fun applyRouteToStyle(style: Style, route: RouteResult?) {
         )
         style.addLayer(
             LineLayer(ROUTE_LAYER, ROUTE_SOURCE).withProperties(
-                PropertyFactory.lineColor("#0E7C66"),
+                PropertyFactory.lineColor("#1E96FC"),
                 PropertyFactory.lineWidth(6f),
                 PropertyFactory.lineOpacity(0.98f),
             ),
@@ -670,7 +826,7 @@ private fun applyRouteToStyle(style: Style, route: RouteResult?) {
         style.addLayer(
             CircleLayer("midonav-start-circle", START_SOURCE).withProperties(
                 PropertyFactory.circleRadius(9f),
-                PropertyFactory.circleColor("#0E7C66"),
+                PropertyFactory.circleColor("#1E96FC"),
                 PropertyFactory.circleStrokeWidth(3f),
                 PropertyFactory.circleStrokeColor("#FFFFFF"),
             ),

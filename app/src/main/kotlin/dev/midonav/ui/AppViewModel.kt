@@ -9,6 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.midonav.core.locale.AppLanguage
 import dev.midonav.core.model.LatLng
+import dev.midonav.core.model.bearingTo
+import dev.midonav.core.model.distanceTo
 import dev.midonav.core.network.DownloadProgress
 import dev.midonav.core.network.OkHttpDownloadClient
 import dev.midonav.core.prefs.AppPreferences
@@ -59,6 +61,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import org.json.JSONArray
+import org.json.JSONObject
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -131,6 +135,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun tr(de: String, en: String): String =
         if (uiLanguageState.value == AppLanguage.DE) de else en
 
+    val distanceUnitState: StateFlow<String> = preferences.distanceUnit
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "metric")
+
+    // ----- Home / work places (set from search, routed to from the map) -----
+
+    private val homeWorkPrefs = app.getSharedPreferences("midonav_home_work", Context.MODE_PRIVATE)
+
+    private fun loadHomeWork(kind: String): Pair<LatLng, String>? {
+        val lat = homeWorkPrefs.getString("${kind}_lat", null)?.toDoubleOrNull() ?: return null
+        val lon = homeWorkPrefs.getString("${kind}_lon", null)?.toDoubleOrNull() ?: return null
+        return LatLng(lat, lon) to (homeWorkPrefs.getString("${kind}_label", "") ?: "")
+    }
+
+    private val _homePlace = MutableStateFlow(loadHomeWork("home"))
+    val homePlace: StateFlow<Pair<LatLng, String>?> = _homePlace
+    private val _workPlace = MutableStateFlow(loadHomeWork("work"))
+    val workPlace: StateFlow<Pair<LatLng, String>?> = _workPlace
+
+    /** Next search result is saved as home/work instead of becoming a route goal. */
+    private val _pendingHomeWork = MutableStateFlow<String?>(null)
+    val pendingHomeWork: StateFlow<String?> = _pendingHomeWork
+
+    fun setPendingHomeWork(kind: String?) {
+        _pendingHomeWork.value = kind
+    }
+
+    fun saveHomeWork(kind: String, point: LatLng, label: String) {
+        homeWorkPrefs.edit()
+            .putString("${kind}_lat", point.latitude.toString())
+            .putString("${kind}_lon", point.longitude.toString())
+            .putString("${kind}_label", label)
+            .apply()
+        if (kind == "home") _homePlace.value = point to label else _workPlace.value = point to label
+        _pendingHomeWork.value = null
+        _message.value = tr(
+            if (kind == "home") "Zuhause gespeichert" else "Arbeit gespeichert",
+            if (kind == "home") "Home saved" else "Work saved",
+        )
+    }
+
+    fun clearHomeWork(kind: String) {
+        homeWorkPrefs.edit().remove("${kind}_lat").remove("${kind}_lon").remove("${kind}_label").apply()
+        if (kind == "home") _homePlace.value = null else _workPlace.value = null
+    }
+
     private val _routes = MutableStateFlow<List<RouteResult>>(emptyList())
     val routes: StateFlow<List<RouteResult>> = _routes
 
@@ -189,6 +238,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         locationJob = viewModelScope.launch {
             locationProvider.flow().collect { fix ->
                 _location.value = fix
+                checkWrongWay(fix)
                 maybeReroute(fix)
             }
         }
@@ -200,6 +250,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun consumeMessage() {
         _message.value = null
+    }
+
+    fun showMessage(text: String) {
+        _message.value = text
     }
 
     // ---------- offline data ----------
@@ -615,6 +669,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         NavigationService.stop(getApplication())
     }
 
+    private var lastWrongWayAt = 0L
+
+    /** Warns when driving against the route direction (optional setting). */
+    private suspend fun checkWrongWay(fix: LocationFix) {
+        if (!preferences.wrongWayWarning.first()) return
+        val route = NavigationController.activeRoute ?: return
+        val speed = fix.speedMps ?: return
+        if (speed < 8.0) return
+        val bearing = fix.bearingDeg ?: return
+        var bestIdx = 0
+        var bestDist = Double.MAX_VALUE
+        route.points.forEachIndexed { idx, p ->
+            val d = p.distanceTo(fix.position)
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        if (bestDist > 60.0) return
+        val next = route.points.getOrNull(bestIdx + 1) ?: route.points.getOrNull(bestIdx - 1) ?: return
+        var diff = kotlin.math.abs(bearing - fix.position.bearingTo(next)) % 360.0
+        if (diff > 180.0) diff = 360.0 - diff
+        val now = System.currentTimeMillis()
+        if (diff > 140.0 && now - lastWrongWayAt > 30_000) {
+            lastWrongWayAt = now
+            _message.value = tr("Achtung: Falsche Fahrtrichtung!", "Warning: wrong way!")
+        }
+    }
+
     private suspend fun maybeReroute(fix: LocationFix) {
         val route = NavigationController.activeRoute ?: return
         val state = NavigationController.currentState() ?: return
@@ -781,4 +864,123 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openWebStyle(): String = MapStyles.ONLINE_STYLE_URL
+
+    fun resetDefaults() {
+        viewModelScope.launch {
+            preferences.resetAll()
+            _message.value = tr("Einstellungen zurückgesetzt", "Settings reset to defaults")
+        }
+    }
+
+    // ---------- backup & restore (favorites, routes, profiles, fuel log) ----------
+
+    suspend fun buildBackupJson(): String {
+        val root = JSONObject()
+            .put("app", "MidoNav")
+            .put("version", 1)
+            .put("exportedAt", System.currentTimeMillis())
+        val favs = JSONArray()
+        favorites.value.forEach { fav ->
+            favs.put(
+                JSONObject()
+                    .put("name", fav.name).put("lat", fav.lat).put("lon", fav.lon)
+                    .put("category", fav.category).put("note", fav.note),
+            )
+        }
+        root.put("favorites", favs)
+        val routes = JSONArray()
+        savedRoutes.value.forEach { r ->
+            routes.put(
+                JSONObject()
+                    .put("name", r.name).put("mode", r.mode).put("waypoints", r.waypoints)
+                    .put("distanceMeters", r.distanceMeters).put("durationSeconds", r.durationSeconds),
+            )
+        }
+        root.put("savedRoutes", routes)
+        val profiles = JSONArray()
+        profileManager.profiles.first().forEach { p ->
+            profiles.put(
+                JSONObject()
+                    .put("id", p.id).put("name", p.name).put("mode", p.mode)
+                    .put("avoidTolls", p.avoidTolls).put("avoidHighways", p.avoidHighways)
+                    .put("avoidFerries", p.avoidFerries).put("voiceEnabled", p.voiceEnabled)
+                    .put("voiceLanguage", p.voiceLanguage).put("uiLanguage", p.uiLanguage)
+                    .put("mapStyle", p.mapStyle).put("nightMode", p.nightMode)
+                    .put("downloadOnMobile", p.downloadOnMobile)
+                    .put("fuelType", p.fuelType).put("rangeKm", p.rangeKm)
+                    .put("emissionClass", p.emissionClass).put("firstRegistration", p.firstRegistration)
+                    .put("maxSpeedKmh", p.maxSpeedKmh),
+            )
+        }
+        root.put("profiles", profiles)
+        root.put("fuelEntries", FuelLogStore.loadRaw(getApplication()))
+        return root.toString(2)
+    }
+
+    /** Restores a backup created by [buildBackupJson]; returns a user message. */
+    suspend fun importBackupJson(text: String): String {
+        return try {
+            val root = JSONObject(text)
+            var favCount = 0
+            root.optJSONArray("favorites")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    favoritesRepo.add(
+                        o.optString("name").ifBlank { "Favorit" },
+                        LatLng(o.optDouble("lat"), o.optDouble("lon")),
+                        o.optString("category", "place"),
+                        o.optString("note", ""),
+                    )
+                    favCount++
+                }
+            }
+            var routeCount = 0
+            root.optJSONArray("savedRoutes")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    savedRoutesRepo.save(
+                        o.optString("name").ifBlank { "Route" },
+                        o.optString("mode", "car"),
+                        SavedRoutesRepository.decodeWaypoints(o.optString("waypoints")),
+                        o.optDouble("distanceMeters"),
+                        o.optDouble("durationSeconds"),
+                    )
+                    routeCount++
+                }
+            }
+            root.optJSONArray("profiles")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    profileManager.save(
+                        NavigationProfile(
+                            id = o.optString("id").ifBlank { "profile-${System.currentTimeMillis()}-$i" },
+                            name = o.optString("name").ifBlank { "Profil" },
+                            mode = o.optString("mode", "car"),
+                            avoidTolls = o.optBoolean("avoidTolls"),
+                            avoidHighways = o.optBoolean("avoidHighways"),
+                            avoidFerries = o.optBoolean("avoidFerries"),
+                            voiceEnabled = o.optBoolean("voiceEnabled", true),
+                            voiceLanguage = o.optString("voiceLanguage", "en"),
+                            uiLanguage = o.optString("uiLanguage", "en"),
+                            mapStyle = o.optString("mapStyle", "default"),
+                            nightMode = o.optString("nightMode", "auto"),
+                            downloadOnMobile = o.optBoolean("downloadOnMobile"),
+                            fuelType = o.optString("fuelType", "Benzin"),
+                            rangeKm = o.optInt("rangeKm"),
+                            emissionClass = o.optString("emissionClass", ""),
+                            firstRegistration = o.optInt("firstRegistration"),
+                            maxSpeedKmh = o.optInt("maxSpeedKmh"),
+                        ),
+                    )
+                }
+            }
+            root.optJSONArray("fuelEntries")?.let { FuelLogStore.saveRaw(getApplication(), it) }
+            tr(
+                "$favCount Favoriten und $routeCount Routen wiederhergestellt",
+                "$favCount favorites and $routeCount routes restored",
+            )
+        } catch (e: Exception) {
+            tr("Import fehlgeschlagen: ${e.message}", "Import failed: ${e.message}")
+        }
+    }
 }
